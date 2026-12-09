@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 project(nasmon CXX)
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ---------------------------------------------------------------------------
 # Vendored Boost (third_party/boost_1_92_0), built from source.
@@ -32,5 +35,4 @@ add_executable(nasmon
     src/collect.cpp
     src/store.cpp
     src/http.cpp)
-target_compile_features(nasmon PRIVATE cxx_std_20)
 target_link_libraries(nasmon PRIVATE Boost::cobalt Boost::asio ${LIBURING})

@@ -16,9 +16,20 @@
 #include <set>
 #include <tuple>
 #include <sys/wait.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/connect_pipe.hpp>
+#include <boost/asio/posix/stream_descriptor.hpp>
+#include <boost/asio/readable_pipe.hpp>
+#include <boost/asio/writable_pipe.hpp>
+#include <boost/cobalt.hpp>
 
 namespace nasmon {
+
+namespace asio = boost::asio;
+namespace cobalt = boost::cobalt;
 
 namespace {
 
@@ -163,34 +174,42 @@ u32 pid_of(std::string_view name)
     return static_cast<u32>(v);
 }
 
-// sync fork/exec with output capture; collector thread only, never a shell
+// async fork/exec with output capture; never a shell. The pipe read and
+// the child reaping are co_awaited on the shared cobalt loop, so a slow
+// smartctl/zpool never stalls HTTP clients or the sampling timer.
 struct exec_result
 {
     int exit_code = -1;
     std::string out;
 };
 
-exec_result exec_capture(const std::vector<std::string> &args)
+cobalt::task<exec_result> exec_capture(std::vector<std::string> args)
 {
-    int fds[2];
-    if (::pipe2(fds, O_CLOEXEC) != 0)
-        return {-1, "pipe2 failed"};
+    const auto ex = co_await cobalt::this_coro::executor;
+
+    asio::readable_pipe read_end(ex);
+    asio::writable_pipe write_end(ex);
+    boost::system::error_code pec;
+    asio::connect_pipe(read_end, write_end, pec);
+    if (pec)
+        co_return exec_result{-1, "pipe2 failed: " + pec.message()};
 
     const pid_t pid = ::fork();
     if (pid < 0)
     {
-        ::close(fds[0]);
-        ::close(fds[1]);
-        return {-1, "fork failed"};
+        read_end.close();
+        write_end.close();
+        co_return exec_result{-1, "fork failed"};
     }
     if (pid == 0)
     {
-        ::dup2(fds[1], STDOUT_FILENO);
-        ::dup2(fds[1], STDERR_FILENO);
+        const int wfd = write_end.native_handle();
+        ::dup2(wfd, STDOUT_FILENO);
+        ::dup2(wfd, STDERR_FILENO);
         // close everything >= 3 so the child never inherits our sockets,
         // data-file fd or the io_uring instance; stdout/stderr (0/1/2)
-        // are already in place and the pipe write end is O_CLOEXEC anyway
-        ::close_range(3, ~0ULL, 0);
+        // are already in place
+        ::close_range(3, ~0U, 0);
         std::vector<char *> argv;
         argv.reserve(args.size() + 1);
         for (auto &a : args)
@@ -200,18 +219,111 @@ exec_result exec_capture(const std::vector<std::string> &args)
         _exit(127);  // execvp failed (binary not installed)
     }
 
-    ::close(fds[1]);
+    // parent: drop the write end so the read side sees EOF on child exit
+    write_end.close();
+
     exec_result res;
     char buf[4096];
-    ssize_t n;
-    while ((n = ::read(fds[0], buf, sizeof(buf))) > 0)
+    for (;;)
+    {
+        auto [ec, n] = co_await read_end.async_read_some(
+            asio::buffer(buf), asio::as_tuple(cobalt::use_op));
+        if (ec || n == 0)
+            break;
         res.out.append(buf, static_cast<std::size_t>(n));
-    ::close(fds[0]);
+    }
+    read_end.close();
 
+    // reap without blocking: pidfd becomes readable when the child exits
     int status = 0;
-    ::waitpid(pid, &status, 0);
+#ifdef SYS_pidfd_open
+    if (const int pfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));
+        pfd >= 0)
+    {
+        asio::posix::stream_descriptor pd(ex, pfd);
+        (void)co_await pd.async_wait(asio::posix::descriptor_base::wait_read,
+                                     asio::as_tuple(cobalt::use_op));
+    }
+#endif
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    {
+    }
     res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    return res;
+    co_return res;
+}
+
+// smartctl temperature fallback, ~0.1-1s per disk, co_awaited
+cobalt::task<std::optional<i32>> query_smart_temp(std::string dev, bool nvme,
+                                                  bool &failed_logged)
+{
+    auto r = co_await exec_capture({"smartctl", "-A", std::move(dev)});
+    if (r.exit_code != 0)
+    {
+        if (r.exit_code == 127 && !failed_logged)
+        {
+            std::cerr << "nasmon: smartctl not available, "
+                         "no disk temp fallback\n";
+            failed_logged = true;
+        }
+        co_return std::nullopt;
+    }
+    // SATA: attribute 194 raw value (f[9]) — the VALUE column (f[3])
+    // is a normalized score, NOT a temperature
+    // NVMe: "Temperature: <n> Celsius"
+    for (const auto line : split_lines(r.out))
+    {
+        const auto f = split_ws(line);
+        if (!nvme && f.size() >= 10 && f[0] == "194")
+        {
+            u64 t = 0;
+            if (parse_u64(f[9], t) && t > 0 && t <= 100)
+                co_return static_cast<i32>(t * 1000);
+            co_return std::nullopt;
+        }
+        if (nvme && f.size() >= 2 && f[0] == "Temperature:")
+        {
+            u64 t = 0;
+            if (parse_u64(f[1], t) && t > 0 && t <= 100)
+                co_return static_cast<i32>(t * 1000);
+            co_return std::nullopt;
+        }
+    }
+    co_return std::nullopt;
+}
+
+cobalt::task<std::vector<Pool>> query_pools(bool &failed_logged)
+{
+    std::vector<Pool> out;
+    auto r = co_await exec_capture({"zpool", "list", "-p", "-H", "-o",
+                                    "name,size,alloc,free,frag,cap,health"});
+    if (r.exit_code == 127 && !failed_logged)
+    {
+        std::cerr << "nasmon: zpool not available, ZFS stats disabled\n";
+        failed_logged = true;
+    }
+    if (r.exit_code != 0)
+        co_return out;
+    for (const auto line : split_lines(r.out))
+    {
+        const auto f = split_ws(line);
+        if (f.size() < 7)
+            continue;
+        Pool p{};
+        copy_field(p.name, f[0]);
+        (void)parse_u64(f[1], p.size);
+        (void)parse_u64(f[2], p.alloc);
+        const auto pct = [](std::string_view v) {
+            if (!v.empty() && v.back() == '%')
+                v.remove_suffix(1);
+            u64 x = 0;
+            return parse_u64(v, x) ? static_cast<u32>(std::min<u64>(x, 100)) : 0;
+        };
+        p.frag_pct = pct(f[4]);
+        p.cap_pct = pct(f[5]);
+        copy_field(p.health, f[6]);
+        out.push_back(p);
+    }
+    co_return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -479,7 +591,7 @@ std::tuple<int, u64, std::string_view> temp_sort_key(std::string_view label)
 
 }  // namespace
 
-Sample collector::collect()
+cobalt::task<Sample> collector::collect()
 {
     Sample s;
     s.seq = tick_;
@@ -504,51 +616,14 @@ Sample collector::collect()
         {
             smart_temps_.clear();
 
-            // extract temperature from smartctl -A output:
-            //   SATA: attribute 194 raw value (f[9]) — the VALUE column
-            //   (f[3]) is a normalized score, NOT a temperature
-            //   NVMe: "Temperature: <n> Celsius"
-            const auto query = [&](const std::string &dev,
-                                   bool nvme) -> std::optional<i32> {
-                auto r = exec_capture({"smartctl", "-A", dev});
-                if (r.exit_code != 0)
-                {
-                    if (r.exit_code == 127 && !smartctl_failed_logged_)
-                    {
-                        std::cerr << "nasmon: smartctl not available, "
-                                     "no disk temp fallback\n";
-                        smartctl_failed_logged_ = true;
-                    }
-                    return std::nullopt;
-                }
-                for (const auto line : split_lines(r.out))
-                {
-                    const auto f = split_ws(line);
-                    if (!nvme && f.size() >= 10 && f[0] == "194")
-                    {
-                        u64 t = 0;
-                        if (parse_u64(f[9], t) && t > 0 && t <= 100)
-                            return static_cast<i32>(t * 1000);
-                        return std::nullopt;
-                    }
-                    if (nvme && f.size() >= 2 && f[0] == "Temperature:")
-                    {
-                        u64 t = 0;
-                        if (parse_u64(f[1], t) && t > 0 && t <= 100)
-                            return static_cast<i32>(t * 1000);
-                        return std::nullopt;
-                    }
-                }
-                return std::nullopt;
-            };
-
             for (const auto &blk : list_dir("/sys/block"))
             {
                 if (!blk.starts_with("sd") || blk.size() != 3)
                     continue;
                 if (covered.contains(blk))
                     continue;
-                if (const auto t = query("/dev/" + blk, false))
+                if (const auto t = co_await query_smart_temp(
+                        "/dev/" + blk, false, smartctl_failed_logged_))
                 {
                     // prefer the bay-slot name (exp-0-disk-N) so the user
                     // knows which cage slot the disk lives in
@@ -559,7 +634,8 @@ Sample collector::collect()
             }
             for (const auto &nv : list_dir("/sys/class/nvme"))
             {
-                if (const auto t = query("/dev/" + nv, true))
+                if (const auto t = co_await query_smart_temp(
+                        "/dev/" + nv, true, smartctl_failed_logged_))
                     smart_temps_[nv] = t.value();
             }
         }
@@ -575,39 +651,7 @@ Sample collector::collect()
     // ---- zfs pools: refresh every zfs_every samples, cache in between
     if (tick_ % static_cast<unsigned>(std::max(cfg_.zfs_every, 1)) == 0 ||
         last_pools_.empty())
-        last_pools_ = [&] {
-            std::vector<Pool> out;
-            auto r = exec_capture({"zpool", "list", "-p", "-H", "-o",
-                                   "name,size,alloc,free,frag,cap,health"});
-            if (r.exit_code == 127 && !zpool_failed_logged_)
-            {
-                std::cerr << "nasmon: zpool not available, ZFS stats disabled\n";
-                zpool_failed_logged_ = true;
-            }
-            if (r.exit_code != 0)
-                return out;
-            for (const auto line : split_lines(r.out))
-            {
-                const auto f = split_ws(line);
-                if (f.size() < 7)
-                    continue;
-                Pool p{};
-                copy_field(p.name, f[0]);
-                (void)parse_u64(f[1], p.size);
-                (void)parse_u64(f[2], p.alloc);
-                const auto pct = [](std::string_view v) {
-                    if (!v.empty() && v.back() == '%')
-                        v.remove_suffix(1);
-                    u64 x = 0;
-                    return parse_u64(v, x) ? static_cast<u32>(std::min<u64>(x, 100)) : 0;
-                };
-                p.frag_pct = pct(f[4]);
-                p.cap_pct = pct(f[5]);
-                copy_field(p.health, f[6]);
-                out.push_back(p);
-            }
-            return out;
-        }();
+        last_pools_ = co_await query_pools(zpool_failed_logged_);
     s.pools = last_pools_;
 
     // ---- process top-N: cpu% = delta_jiffies / (hz * dt) against the
@@ -729,7 +773,7 @@ Sample collector::collect()
               });
 
     ++tick_;
-    return s;
+    co_return s;
 }
 
 }  // namespace nasmon

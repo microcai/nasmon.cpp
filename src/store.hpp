@@ -8,22 +8,22 @@
 // File format: u32 magic ('NMON'), u32 format version, then records:
 //   u32 payload_len | payload (see sample.hpp layout)
 //
-// IO model: append() does a small O_APPEND write on the collector thread
-// (blocking is fine there, it never touches the event loop). History
-// reads happen on the cobalt event loop and go through
-// asio::stream_file, which uses the io_uring backend
-// (-DBOOST_ASIO_HAS_IO_URING) — so query() co_awaits its file IO and
-// never stalls other HTTP clients.
+// IO model: both append() and query() run on the cobalt event loop and
+// use asio::stream_file backed by io_uring
+// (-DBOOST_ASIO_HAS_IO_URING), so file IO is co_awaited instead of
+// blocking HTTP clients or the collector timer.
 
 #pragma once
 
 #include "sample.hpp"
 
 #include <boost/asio.hpp>
+#include <boost/asio/stream_file.hpp>
 #include <boost/cobalt.hpp>
 
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,13 +40,12 @@ public:
     // restart; keeps max_ring samples in memory
     store(asio::any_io_executor ex, std::string data_dir, int keep_days,
           std::size_t max_ring);
-    ~store();
 
     store(const store &) = delete;
     store &operator=(const store &) = delete;
 
-    void append(const Sample &s);  // collector thread, small sync append
-    Sample latest();               // newest sample (may be empty)
+    cobalt::task<void> append(const Sample &s);  // co_awaited async append
+    Sample latest();                             // newest sample (may be empty)
 
     // history over the last `seconds`, downsampled to max_points entries;
     // in-memory ring first, older day files co_awaited via io_uring
@@ -57,7 +56,7 @@ public:
 private:
     void load_history();                   // ring warm-up from disk (startup)
     void prune_old_files();                // keep_days retention
-    int open_day_file(u64 ts);             // fd for the file holding ts
+    cobalt::task<bool> open_day_file(u64 ts);  // open the file holding ts
     static u64 day_of(u64 ts) { return ts / 86400; }
     static std::string day_name(u64 day);  // YYYYMMDD.nm
 
@@ -68,7 +67,7 @@ private:
 
     std::mutex mu_;
     std::deque<Sample> ring_;
-    int fd_ = -1;
+    std::optional<asio::stream_file> file_;
     u64 fd_day_ = 0;
 
     std::string hostname_;

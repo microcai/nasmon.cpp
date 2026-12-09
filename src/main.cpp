@@ -33,6 +33,7 @@
 #include <string_view>
 
 #include <boost/asio/steady_timer.hpp>
+#include <boost/system/system_error.hpp>
 
 namespace nasmon {
 
@@ -149,7 +150,13 @@ cobalt::task<void> collector_loop(collector_config cc, store &st)
     {
         try
         {
-            st.append(col.collect());
+            co_await st.append(co_await col.collect());
+        }
+        catch (const boost::system::system_error &e)
+        {
+            if (e.code() == asio::error::operation_aborted)
+                co_return;  // SIGTERM/SIGINT: cancellation, stop quietly
+            std::cerr << std::format("nasmon: collect failed: {}\n", e.what());
         }
         catch (const std::exception &e)
         {
@@ -181,12 +188,13 @@ try
     const auto ex = co_await nasmon::cobalt::this_coro::executor;
     nasmon::store st(ex, c.data_dir, c.keep_days, ring_capacity);
     c.hc.interval_sec = c.cc.interval_sec;
-    c.hc.interval_sec = c.cc.interval_sec;
 
-    nasmon::cobalt::spawn(ex, nasmon::collector_loop(c.cc, st),
-                          nasmon::asio::detached);
-
-    co_await nasmon::serve_http(c.hc, st);
+    // Both tasks stay owned by co_main: on SIGTERM/SIGINT cobalt cancels
+    // co_main, gather forwards the cancellation and joins both children
+    // before `st` goes out of scope. Detaching the collector would leave it
+    // running after store is destroyed (use-after-free on shutdown).
+    co_await nasmon::cobalt::gather(nasmon::collector_loop(c.cc, st),
+                                    nasmon::serve_http(c.hc, st));
     co_return 0;
 }
 catch (const std::exception &e)

@@ -3,10 +3,14 @@
 
 #include "sample.hpp"
 
+#include <boost/cobalt.hpp>
+
 #include <string>
 #include <unordered_map>
 
 namespace nasmon {
+
+namespace cobalt = boost::cobalt;
 
 struct collector_config
 {
@@ -23,8 +27,8 @@ class collector
 public:
     explicit collector(const collector_config &cfg) : cfg_(cfg) {}
 
-    // gather one full sample; never throws, missing sources are skipped
-    Sample collect();
+    // gather one full sample; missing sources are skipped
+    cobalt::task<Sample> collect();
 
 private:
     collector_config cfg_;

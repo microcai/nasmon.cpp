@@ -11,8 +11,10 @@
 #include <filesystem>
 #include <format>
 #include <iostream>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <boost/asio/stream_file.hpp>
+#include <boost/asio/write.hpp>
 
 namespace nasmon {
 
@@ -100,12 +102,6 @@ store::store(asio::any_io_executor ex, std::string data_dir, int keep_days,
     load_history();
 }
 
-store::~store()
-{
-    if (fd_ >= 0)
-        ::close(fd_);
-}
-
 std::string store::day_name(u64 day)
 {
     const std::time_t t = static_cast<std::time_t>(day * 86400);
@@ -115,63 +111,77 @@ std::string store::day_name(u64 day)
                        tm.tm_mday);
 }
 
-int store::open_day_file(u64 ts)
+cobalt::task<bool> store::open_day_file(u64 ts)
 {
     const u64 day = day_of(ts);
-    if (fd_ >= 0 && fd_day_ == day)
-        return fd_;
+    if (file_ && fd_day_ == day)
+        co_return true;
 
-    // day rollover: also the natural point to enforce retention
-    if (fd_ >= 0)
+    // day rollover: close yesterday's file first, then enforce retention
+    const bool had_file = file_.has_value();
+    file_.reset();
+    fd_day_ = 0;
+    if (had_file)
         prune_old_files();
-    if (fd_ >= 0)
-        ::close(fd_);
-    fd_ = -1;
 
     const std::string path = dir_ + "/" + day_name(day);
+
+    // header validation is a one-off async read at rollover: an existing
+    // file must carry the right magic/version, otherwise we rewrite it
     bool need_header = true;
-    if (int exist = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); exist >= 0)
     {
-        u32 magic = 0, ver = 0;
-        std::string head;
-        if (read_all(exist, head, 8) && head.size() == 8)
+        asio::stream_file probe(ex_);
+        boost::system::error_code oec;
+        probe.open(path, asio::file_base::read_only, oec);
+        if (!oec)
         {
-            std::memcpy(&magic, head.data(), 4);
-            std::memcpy(&ver, head.data() + 4, 4);
-            need_header = !(magic == file_magic && ver == format_version);
+            char head[8];
+            auto [ec, n] = co_await probe.async_read_some(
+                asio::buffer(head), asio::as_tuple(cobalt::use_op));
+            if (!ec && n == 8)
+            {
+                u32 magic = 0, ver = 0;
+                std::memcpy(&magic, head, 4);
+                std::memcpy(&ver, head + 4, 4);
+                need_header = !(magic == file_magic && ver == format_version);
+            }
         }
-        ::close(exist);
     }
 
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
-    if (fd < 0)
+    asio::stream_file f(ex_);
+    boost::system::error_code oec;
+    f.open(path, asio::file_base::write_only | asio::file_base::append |
+                    asio::file_base::create,
+             oec);
+    if (oec)
     {
         std::cerr << std::format("nasmon: cannot open {}: {}\n", path,
-                                 std::strerror(errno));
-        return -1;
+                                 oec.message());
+        co_return false;
     }
+    ::fchmod(f.native_handle(), 0644);
+
     if (need_header)
     {
-        const std::string head = [&] {
-            std::string h;
-            const u32 m = file_magic, v = format_version;
-            h.append(reinterpret_cast<const char *>(&m), 4);
-            h.append(reinterpret_cast<const char *>(&v), 4);
-            return h;
-        }();
-        if (::write(fd, head.data(), head.size()) != static_cast<ssize_t>(head.size()))
+        std::string head;
+        const u32 m = file_magic, v = format_version;
+        head.append(reinterpret_cast<const char *>(&m), 4);
+        head.append(reinterpret_cast<const char *>(&v), 4);
+        auto [ec, n] = co_await asio::async_write(
+            f, asio::buffer(head), asio::as_tuple(cobalt::use_op));
+        if (ec || n != head.size())
         {
             std::cerr << std::format("nasmon: short header write on {}\n", path);
-            ::close(fd);
-            return -1;
+            co_return false;
         }
     }
-    fd_ = fd;
+
+    file_ = std::move(f);
     fd_day_ = day;
-    return fd_;
+    co_return true;
 }
 
-void store::append(const Sample &s)
+cobalt::task<void> store::append(const Sample &s)
 {
     const std::string payload = encode_payload(s);
     std::string rec;
@@ -179,14 +189,23 @@ void store::append(const Sample &s)
     rec.append(reinterpret_cast<const char *>(&len), 4);
     rec += payload;
 
-    std::lock_guard lk(mu_);
-    ring_.push_back(s);
-    while (ring_.size() > max_ring_)
-        ring_.pop_front();
+    // publish to the in-memory ring first so /api/current never waits on IO
+    {
+        std::lock_guard lk(mu_);
+        ring_.push_back(s);
+        while (ring_.size() > max_ring_)
+            ring_.pop_front();
+    }
 
-    const int fd = open_day_file(s.ts);
-    if (fd >= 0 && ::write(fd, rec.data(), rec.size()) < 0)
-        std::cerr << std::format("nasmon: append failed: {}\n", std::strerror(errno));
+    if (!(co_await open_day_file(s.ts)))
+        co_return;
+
+    auto [ec, n] = co_await asio::async_write(
+        *file_, asio::buffer(rec), asio::as_tuple(cobalt::use_op));
+    if (ec)
+        std::cerr << std::format("nasmon: append failed: {}\n", ec.message());
+    else if (n != rec.size())
+        std::cerr << std::format("nasmon: short append: {} of {}\n", n, rec.size());
 }
 
 Sample store::latest()
