@@ -636,6 +636,7 @@ TypedSample collector::collect_proc()
     };
     std::vector<proc_row> rows;
     std::unordered_map<u32, u64> next_prev;
+    u64 kernel_delta = 0;
 
     for (const auto &d : list_dir("/proc"))
     {
@@ -651,27 +652,41 @@ TypedSample collector::collect_proc()
         const auto rp = stat.rfind(')');
         if (lp == std::string::npos || rp == std::string::npos || rp < lp)
             continue;
-        const auto f = split_ws(stat.substr(rp + 1));
+        // keep the fields string alive: split_ws returns views into it
+        const std::string fields_str = stat.substr(rp + 1);
+        const auto f = split_ws(fields_str);
         // f[0]=state, utime=field14=>f[11], stime=field15=>f[12], ppid=f[1]
         if (f.size() <= 12)
             continue;
-        u64 ut = 0, st = 0, ppid = 0;
+        u64 ut = 0, st = 0, ppid = 0, flags = 0;
         if (!parse_u64(f[11], ut) || !parse_u64(f[12], st))
             continue;
         (void)parse_u64(f[1], ppid);
-        if (ppid == 2)  // kernel thread
-            continue;
+        (void)parse_u64(f[6], flags);  // field 9: process flags (PF_KTHREAD)
+
         const u64 total = ut + st;
+        const auto it = prev_proc_cpu_.find(pid);
+        const u64 delta = (it != prev_proc_cpu_.end() && total > it->second)
+                              ? total - it->second
+                              : 0;
+        next_prev[pid] = total;
+
+        // All kernel threads (PF_KTHREAD) are aggregated into one
+        // synthetic "[内核]" row so their cpu is visible without flooding
+        // the top-N list. ppid==2 is kept as a fallback for old kernels
+        // that are viewed through a different pid namespace.
+        constexpr u64 pf_kthread = 0x00200000ULL;
+        if ((flags & pf_kthread) != 0 || ppid == 2 || pid == 2)
+        {
+            kernel_delta += delta;
+            continue;
+        }
 
         proc_row row;
         row.pid = pid;
         row.comm = stat.substr(lp + 1, rp - lp - 1);
         row.cpu_total = total;
-        const auto it = prev_proc_cpu_.find(pid);
-        row.cpu_delta = (it != prev_proc_cpu_.end() && total > it->second)
-                            ? total - it->second
-                            : 0;
-        next_prev[pid] = total;
+        row.cpu_delta = delta;
 
         if (std::string statm; read_file("/proc/" + d + "/statm", statm))
         {
@@ -686,6 +701,15 @@ TypedSample collector::collect_proc()
     }
     prev_proc_cpu_ = std::move(next_prev);
     prev_ts_ = static_cast<double>(now);
+
+    if (kernel_delta > 0)
+    {
+        proc_row row;
+        row.pid = 0;
+        row.comm = "[内核]";
+        row.cpu_delta = kernel_delta;
+        rows.push_back(std::move(row));
+    }
 
     // top-N: busiest first; if nothing is busy, fill with largest RSS
     std::stable_sort(rows.begin(), rows.end(),
