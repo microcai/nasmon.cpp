@@ -68,7 +68,8 @@ public:
     else
     {
       ::io_uring_prep_accept(sqe, o->socket_,
-          o->peer_endpoint_ ? o->peer_endpoint_->data() : 0,
+          o->peer_endpoint_
+              ? static_cast<sockaddr*>(o->peer_endpoint_->data()) : nullptr,
           o->peer_endpoint_ ? &o->addrlen_ : 0, 0);
     }
   }
