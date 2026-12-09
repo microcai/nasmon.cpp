@@ -1,34 +1,28 @@
 // nasmon — sample.hpp
 //
-// One collected metrics sample and its two wire formats:
-//   - binary payload: what goes into the on-disk ring files (self-made
-//     format, little-endian, fixed-width fields, see encode/decode below)
-//   - JSON: what the HTTP API serves to the dashboard
+// v2 on-disk / wire model: instead of one monolithic sample per tick, the
+// collector emits typed records (cpu/ram/net/disk/temp/zfs/proc), each
+// with its own sampling interval.
 //
-// Binary payload layout (v1). Counts are u16, everything else fixed width.
-//   u32  seq
-//   u64  ts                     unix seconds
-//   u64  cpu[8]                 cumulative jiffies: user nice system idle
-//                              iowait irq softirq steal (whole machine)
-//   u64  mem_total mem_avail buffers cached swap_total swap_free   (bytes)
-//   u64  uptime                 seconds
-//   f32  load1 load5 load15
-//   u16  procs_running procs_blocked
-//   u16  n_net;  entries:  char[16] name, u64 rx, u64 tx           (bytes)
-//   u16  n_disk; entries:  char[16] name, u64 rd_sec, wr_sec, io_ticks_ms
-//   u16  n_pool; entries:  char[64] name, u64 size, alloc,
-//                              u32 frag_pct, cap_pct, char[16] health
-//   u16  n_temp; entries:  char[32] label, i32 mcelsius
-//   u16  n_proc; entries:  char[16] comm, u32 pid, u64 rss, f32 cpu_pct
+// File layout:
+//   16-byte header:  u32 magic ('NMON') | u32 version | u64 reserved(0)
+//   records:         u32 magic ('NREC') | u32 length | u16 type
+//                    | u16 reserved(0) | u64 ts | data | padding
+//
+// `length` is the total record size (header + data + padding) and is
+// always a multiple of 16, so every record starts 16-byte aligned.
+// Unknown types are skipped by their length, making the format
+// extensible without breaking readers.
 
 #pragma once
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace nasmon {
@@ -39,8 +33,26 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using i32 = std::int32_t;
 
-constexpr u32 format_version = 1;
-constexpr u32 file_magic = 0x4E4F4D4E;  // "NMON"
+constexpr u32 format_version = 2;
+constexpr u32 file_magic = 0x4E4F4D4E;    // "NMON"
+constexpr u32 record_magic = 0x4E524543;  // "NREC"
+constexpr std::size_t file_header_size = 16;
+constexpr std::size_t record_header_size = 20;
+constexpr std::size_t record_alignment = 16;
+
+enum class SampleType : u16
+{
+    cpu = 1,
+    ram = 2,
+    net = 3,
+    disk = 4,
+    temp = 5,
+    zfs = 6,
+    proc = 7,
+};
+
+const char *type_name(SampleType t);
+std::optional<SampleType> type_from_name(std::string_view name);
 
 struct NetDev
 {
@@ -64,7 +76,7 @@ struct Pool
 
 struct Temp
 {
-    char label[32];
+    char label[40];
     i32 mcelsius = 0;
 };
 
@@ -76,34 +88,54 @@ struct Proc
     float cpu_pct = 0;
 };
 
-struct Sample
+struct CpuRecord
 {
-    u32 seq = 0;
-    u64 ts = 0;
     u64 cpu[8]{};
-    u64 mem_total = 0, mem_avail = 0, buffers = 0, cached = 0;
-    u64 swap_total = 0, swap_free = 0;
-    u64 uptime = 0;
     float load1 = 0, load5 = 0, load15 = 0;
     u16 procs_running = 0, procs_blocked = 0;
-    std::vector<NetDev> net;
-    std::vector<DiskDev> disks;
-    std::vector<Pool> pools;
-    std::vector<Temp> temps;
-    std::vector<Proc> procs;
+    u64 uptime = 0;
+};
 
-    // cpu busy fraction of non-idle jiffies over the whole history,
-    // i.e. "1 - idle/total" — the classic instantaneous usage figure
-    float cpu_busy_pct() const
-    {
-        u64 total = 0, idle = 0;
-        for (int i = 0; i < 8; ++i)
-            total += cpu[i];
-        idle = cpu[3] + cpu[4];  // idle + iowait
-        if (total == 0)
-            return 0;
-        return std::max(0.0f, std::min(100.0f, 100.0f * (1.0f - float(idle) / float(total))));
-    }
+struct RamRecord
+{
+    u64 total = 0, avail = 0, buffers = 0, cached = 0;
+    u64 swap_total = 0, swap_free = 0;
+};
+
+struct NetRecord
+{
+    std::vector<NetDev> devices;
+};
+
+struct DiskRecord
+{
+    std::vector<DiskDev> devices;
+};
+
+struct TempRecord
+{
+    std::vector<Temp> sensors;
+};
+
+struct ZfsRecord
+{
+    std::vector<Pool> pools;
+};
+
+struct ProcRecord
+{
+    std::vector<Proc> procs;
+};
+
+using RecordData =
+    std::variant<CpuRecord, RamRecord, NetRecord, DiskRecord, TempRecord,
+                 ZfsRecord, ProcRecord>;
+
+struct TypedSample
+{
+    SampleType type = SampleType::cpu;
+    u64 ts = 0;
+    RecordData data;
 };
 
 // copy a string into a fixed char field, always NUL-terminated, truncating
@@ -121,18 +153,18 @@ std::string_view field(const char (&src)[N])
     return std::string_view{src, strnlen(src, N)};
 }
 
-// ---------------------------------------------------------------------------
-// binary payload encode/decode (assumes little-endian host; x86_64 NAS)
-// ---------------------------------------------------------------------------
+// Encode one record: header + type data + zero padding to a 16-byte
+// multiple. `length` in the returned string is the aligned total.
+std::string encode_record(const TypedSample &s);
 
-std::string encode_payload(const Sample &s);
-bool decode_payload(std::string_view buf, Sample &out);
+// Decode the record starting at `pos`; advances `pos` past it.
+// Returns false on corrupt/truncated input. Unknown-but-valid record
+// types are skipped and leave `out` empty (forward compatibility).
+bool decode_record(std::string_view buf, std::size_t &pos,
+                   std::optional<TypedSample> &out);
 
-// ---------------------------------------------------------------------------
-// JSON rendering (values only, caller adds envelope keys)
-// ---------------------------------------------------------------------------
-
+// JSON: {"type":"cpu","ts":...,"data":{...}}
 void json_escape(std::string &out, std::string_view s);
-void sample_to_json(std::string &out, const Sample &s);
+void sample_to_json(std::string &out, const TypedSample &s);
 
 }  // namespace nasmon

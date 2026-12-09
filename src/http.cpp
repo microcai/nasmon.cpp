@@ -2,7 +2,7 @@
 //
 // Routes:
 //   GET /api/meta                      host/version info
-//   GET /api/current                   newest sample
+//   GET /api/current                   newest record of each type (array)
 //   GET /api/history?seconds=&points=  downsampled history
 //   GET /ws (Upgrade)                  websocket sample push + commands
 //   GET /<path>                        static file from web_dir (no "..")
@@ -192,7 +192,15 @@ cobalt::task<void> handle_connection(beast::tcp_stream stream,
                     body = api_meta(*ctx.st, ctx.cfg);
                 else if (path == "/api/current")
                 {
-                    sample_to_json(body, ctx.st->latest());
+                    const auto latest = ctx.st->latest();
+                    body = "[";
+                    for (std::size_t i = 0; i < latest.size(); ++i)
+                    {
+                        if (i)
+                            body += ',';
+                        sample_to_json(body, latest[i]);
+                    }
+                    body += ']';
                 }
                 else if (path == "/api/history")
                 {

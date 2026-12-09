@@ -330,7 +330,7 @@ cobalt::task<std::vector<Pool>> query_pools(bool &failed_logged)
 // procfs scrapers
 // ---------------------------------------------------------------------------
 
-void read_cpu_stat(Sample &s)
+void read_cpu_stat(CpuRecord &s)
 {
     std::string text;
     if (!read_file("/proc/stat", text))
@@ -361,7 +361,7 @@ void read_cpu_stat(Sample &s)
     }
 }
 
-void read_meminfo(Sample &s)
+void read_meminfo(RamRecord &s)
 {
     std::string text;
     if (!read_file("/proc/meminfo", text))
@@ -377,8 +377,8 @@ void read_meminfo(Sample &s)
         if (f.empty() || !parse_u64(f[0], kb))
             continue;
         const u64 bytes = kb * 1024;
-        if (key == "MemTotal") s.mem_total = bytes;
-        else if (key == "MemAvailable") s.mem_avail = bytes;
+        if (key == "MemTotal") s.total = bytes;
+        else if (key == "MemAvailable") s.avail = bytes;
         else if (key == "Buffers") s.buffers = bytes;
         else if (key == "Cached") s.cached = bytes;
         else if (key == "SwapTotal") s.swap_total = bytes;
@@ -386,7 +386,7 @@ void read_meminfo(Sample &s)
     }
 }
 
-void read_load_uptime(Sample &s)
+void read_load_uptime(CpuRecord &s)
 {
     if (std::string t; read_file("/proc/loadavg", t))
     {
@@ -405,7 +405,7 @@ void read_load_uptime(Sample &s)
     }
 }
 
-void read_net_dev(Sample &s)
+void read_net_dev(NetRecord &s)
 {
     std::string text;
     if (!read_file("/proc/net/dev", text))
@@ -427,7 +427,7 @@ void read_net_dev(Sample &s)
             copy_field(e.name, name);
             e.rx = rx;
             e.tx = tx;
-            s.net.push_back(e);
+            s.devices.push_back(e);
         }
     }
 }
@@ -458,7 +458,7 @@ bool is_physical_disk_name(std::string_view n)
     return false;
 }
 
-void read_diskstats(Sample &s)
+void read_diskstats(DiskRecord &s)
 {
     std::string text;
     if (!read_file("/proc/diskstats", text))
@@ -476,7 +476,7 @@ void read_diskstats(Sample &s)
         (void)parse_u64(f[5], e.rd_sec);
         (void)parse_u64(f[9], e.wr_sec);
         (void)parse_u64(f[12], e.io_ticks_ms);
-        s.disks.push_back(e);
+        s.devices.push_back(e);
     }
 }
 
@@ -486,7 +486,7 @@ void read_diskstats(Sample &s)
 
 // scan /sys/class/hwmon; returns disk names (sdX) whose temperature hwmon
 // already covers (e.g. the drivetemp module), so smartctl can skip them
-void read_hwmon_temps(Sample &s, std::set<std::string> &covered_disks,
+void read_hwmon_temps(TempRecord &s, std::set<std::string> &covered_disks,
                       const std::map<std::string, std::string> &bays)
 {
     for (const auto &hw : list_dir("/sys/class/hwmon"))
@@ -550,7 +550,7 @@ void read_hwmon_temps(Sample &s, std::set<std::string> &covered_disks,
             Temp e{};
             copy_field(e.label, label);
             e.mcelsius = static_cast<i32>(v);
-            s.temps.push_back(e);
+            s.sensors.push_back(e);
         }
     }
 }
@@ -591,73 +591,39 @@ std::tuple<int, u64, std::string_view> temp_sort_key(std::string_view label)
 
 }  // namespace
 
-cobalt::task<Sample> collector::collect()
+std::vector<TypedSample> collector::collect_fast()
 {
-    Sample s;
-    s.seq = tick_;
-    s.ts = static_cast<u64>(::time(nullptr));
+    const u64 now = static_cast<u64>(::time(nullptr));
 
-    read_cpu_stat(s);
-    read_meminfo(s);
-    read_load_uptime(s);
-    read_net_dev(s);
-    read_diskstats(s);
+    CpuRecord cpu;
+    read_cpu_stat(cpu);
+    read_load_uptime(cpu);
 
-    // ---- temperatures: hwmon first, smartctl fallback for SATA disks
-    // without drivetemp and NVMe controllers without an hwmon chip
-    {
-        const auto bays = read_bay_map();
-        std::set<std::string> covered;
-        read_hwmon_temps(s, covered, bays);
+    RamRecord ram;
+    read_meminfo(ram);
 
-        // smartctl costs ~0.1-1s per disk: refresh the cache only every
-        // smart_every samples, serve cached values in between
-        if (tick_ % static_cast<unsigned>(std::max(cfg_.smart_every, 1)) == 0)
-        {
-            smart_temps_.clear();
+    NetRecord net;
+    read_net_dev(net);
 
-            for (const auto &blk : list_dir("/sys/block"))
-            {
-                if (!blk.starts_with("sd") || blk.size() != 3)
-                    continue;
-                if (covered.contains(blk))
-                    continue;
-                if (const auto t = co_await query_smart_temp(
-                        "/dev/" + blk, false, smartctl_failed_logged_))
-                {
-                    // prefer the bay-slot name (exp-0-disk-N) so the user
-                    // knows which cage slot the disk lives in
-                    const auto it = bays.find(blk);
-                    smart_temps_[it != bays.end() ? it->second + " " + blk : blk] =
-                        t.value();
-                }
-            }
-            for (const auto &nv : list_dir("/sys/class/nvme"))
-            {
-                if (const auto t = co_await query_smart_temp(
-                        "/dev/" + nv, true, smartctl_failed_logged_))
-                    smart_temps_[nv] = t.value();
-            }
-        }
-        for (const auto &[disk, mc] : smart_temps_)
-        {
-            Temp e{};
-            copy_field(e.label, disk);  // "sda" or bay name like "exp-0-disk-1 sda"
-            e.mcelsius = mc;
-            s.temps.push_back(e);
-        }
-    }
+    DiskRecord disk;
+    read_diskstats(disk);
 
-    // ---- zfs pools: refresh every zfs_every samples, cache in between
-    if (tick_ % static_cast<unsigned>(std::max(cfg_.zfs_every, 1)) == 0 ||
-        last_pools_.empty())
-        last_pools_ = co_await query_pools(zpool_failed_logged_);
-    s.pools = last_pools_;
+    std::vector<TypedSample> out;
+    out.reserve(4);
+    out.push_back(TypedSample{SampleType::cpu, now, std::move(cpu)});
+    out.push_back(TypedSample{SampleType::ram, now, std::move(ram)});
+    out.push_back(TypedSample{SampleType::net, now, std::move(net)});
+    out.push_back(TypedSample{SampleType::disk, now, std::move(disk)});
+    return out;
+}
 
-    // ---- process top-N: cpu% = delta_jiffies / (hz * dt) against the
-    // previous pass; raw totals are kept in prev_proc_cpu_
-    const double now = static_cast<double>(::time(nullptr));
-    const double dt = prev_ts_ > 0 ? now - prev_ts_ : 0.0;
+TypedSample collector::collect_proc()
+{
+    const u64 now = static_cast<u64>(::time(nullptr));
+
+    // process top-N: cpu% = delta_jiffies / (hz * dt) against the previous
+    // pass; raw totals are kept in prev_proc_cpu_
+    const double dt = prev_ts_ > 0 ? static_cast<double>(now) - prev_ts_ : 0.0;
     const long hz = ::sysconf(_SC_CLK_TCK);
 
     struct proc_row
@@ -719,7 +685,7 @@ cobalt::task<Sample> collector::collect()
         rows.push_back(std::move(row));
     }
     prev_proc_cpu_ = std::move(next_prev);
-    prev_ts_ = now;
+    prev_ts_ = static_cast<double>(now);
 
     // top-N: busiest first; if nothing is busy, fill with largest RSS
     std::stable_sort(rows.begin(), rows.end(),
@@ -728,10 +694,12 @@ cobalt::task<Sample> collector::collect()
                              return a.cpu_delta > b.cpu_delta;
                          return a.rss > b.rss;
                      });
+
+    ProcRecord rec;
     std::set<u32> shown;
     for (const auto &p : rows)
     {
-        if (static_cast<int>(s.procs.size()) >= cfg_.top_n)
+        if (static_cast<int>(rec.procs.size()) >= cfg_.top_n)
             break;
         if (p.cpu_delta == 0)
             break;
@@ -742,16 +710,16 @@ cobalt::task<Sample> collector::collect()
         e.cpu_pct = static_cast<float>(
             dt > 0 ? 100.0 * static_cast<double>(p.cpu_delta) / static_cast<double>(hz) / dt
                    : 0.0);
-        s.procs.push_back(e);
+        rec.procs.push_back(e);
         shown.insert(p.pid);
     }
-    if (static_cast<int>(s.procs.size()) < cfg_.top_n)
+    if (static_cast<int>(rec.procs.size()) < cfg_.top_n)
     {
         std::stable_sort(rows.begin(), rows.end(),
                          [](const proc_row &a, const proc_row &b) { return a.rss > b.rss; });
         for (const auto &p : rows)
         {
-            if (static_cast<int>(s.procs.size()) >= cfg_.top_n)
+            if (static_cast<int>(rec.procs.size()) >= cfg_.top_n)
                 break;
             if (shown.contains(p.pid))
                 continue;
@@ -760,20 +728,81 @@ cobalt::task<Sample> collector::collect()
             e.pid = p.pid;
             e.rss = p.rss;
             e.cpu_pct = 0;
-            s.procs.push_back(e);
+            rec.procs.push_back(e);
             shown.insert(p.pid);
         }
     }
 
+    return TypedSample{SampleType::proc, now, std::move(rec)};
+}
+
+cobalt::task<TypedSample> collector::collect_temp()
+{
+    const u64 now = static_cast<u64>(::time(nullptr));
+
+    // hwmon first, smartctl fallback for SATA disks without drivetemp and
+    // NVMe controllers without an hwmon chip
+    const auto bays = read_bay_map();
+    std::set<std::string> covered;
+    TempRecord rec;
+    read_hwmon_temps(rec, covered, bays);
+
+    // smartctl costs ~0.1-1s per disk: refresh the cache only every
+    // smart_sec seconds, serve cached values in between
+    if (now - last_smart_ >= static_cast<u64>(std::max(cfg_.smart_sec, 1)))
+    {
+        last_smart_ = now;
+        smart_temps_.clear();
+
+        for (const auto &blk : list_dir("/sys/block"))
+        {
+            if (!blk.starts_with("sd") || blk.size() != 3)
+                continue;
+            if (covered.contains(blk))
+                continue;
+            if (const auto t = co_await query_smart_temp(
+                    "/dev/" + blk, false, smartctl_failed_logged_))
+            {
+                // prefer the bay-slot name (exp-0-disk-N) so the user
+                // knows which cage slot the disk lives in
+                const auto it = bays.find(blk);
+                smart_temps_[it != bays.end() ? it->second + " " + blk : blk] =
+                    t.value();
+            }
+        }
+        for (const auto &nv : list_dir("/sys/class/nvme"))
+        {
+            if (const auto t = co_await query_smart_temp(
+                    "/dev/" + nv, true, smartctl_failed_logged_))
+                smart_temps_[nv] = t.value();
+        }
+    }
+    for (const auto &[disk, mc] : smart_temps_)
+    {
+        Temp e{};
+        copy_field(e.label, disk);  // "sda" or bay name like "exp-0-disk-1 sda"
+        e.mcelsius = mc;
+        rec.sensors.push_back(e);
+    }
+
     // canonical ordering so every consumer (API, dashboard) sees
     // nvme -> bay disks -> other disks -> board sensors, stable across runs
-    std::sort(s.temps.begin(), s.temps.end(),
+    std::sort(rec.sensors.begin(), rec.sensors.end(),
               [](const Temp &a, const Temp &b) {
                   return temp_sort_key(field(a.label)) < temp_sort_key(field(b.label));
               });
 
-    ++tick_;
-    co_return s;
+    co_return TypedSample{SampleType::temp, now, std::move(rec)};
+}
+
+cobalt::task<TypedSample> collector::collect_zfs()
+{
+    const u64 now = static_cast<u64>(::time(nullptr));
+
+    ZfsRecord rec;
+    rec.pools = co_await query_pools(zpool_failed_logged_);
+
+    co_return TypedSample{SampleType::zfs, now, std::move(rec)};
 }
 
 }  // namespace nasmon

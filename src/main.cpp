@@ -54,13 +54,16 @@ void print_usage(std::ostream &os)
 {
     os << std::format(
         "Usage: nasmon [--port 8787] [--web-dir ./www] [--data-dir /var/cache/nasmon]\n"
-        "              [--interval 5] [--keep-days 30] [--top-n 8]\n"
-        "              [--zfs-every 6] [--smart-every 12]\n"
+        "              [--interval 5] [--proc-every 10] [--temp-every 30]\n"
+        "              [--zfs-every 30] [--smart-every 60]\n"
+        "              [--keep-days 30] [--top-n 8]\n"
         "\n"
-        "  --interval    sampling period in seconds (1..3600)\n"
-        "  --keep-days   delete data files older than this many days (0 = keep)\n"
-        "  --zfs-every   run `zpool list` every N samples (cached in between)\n"
-        "  --smart-every run smartctl fallback every N samples (cached in between)\n");
+        "  --interval    cpu/ram/net/disk sampling period in seconds (1..3600)\n"
+        "  --proc-every  process top-N period in seconds\n"
+        "  --temp-every  temperature record period in seconds\n"
+        "  --zfs-every   `zpool list` period in seconds\n"
+        "  --smart-every smartctl fallback cache TTL in seconds\n"
+        "  --keep-days   delete data files older than this many days (0 = keep)\n");
 }
 
 bool parse_long(std::string_view s, long &out)
@@ -122,10 +125,14 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         if (rc == 0) { c.keep_days = static_cast<int>(n); continue; }
         if ((rc = num_of(i, "--top-n", n, 1, 64)) < 0) return std::nullopt;
         if (rc == 0) { c.cc.top_n = static_cast<int>(n); continue; }
-        if ((rc = num_of(i, "--zfs-every", n, 1, 100000)) < 0) return std::nullopt;
-        if (rc == 0) { c.cc.zfs_every = static_cast<int>(n); continue; }
-        if ((rc = num_of(i, "--smart-every", n, 1, 100000)) < 0) return std::nullopt;
-        if (rc == 0) { c.cc.smart_every = static_cast<int>(n); continue; }
+        if ((rc = num_of(i, "--proc-every", n, 1, 86400)) < 0) return std::nullopt;
+        if (rc == 0) { c.cc.proc_sec = static_cast<int>(n); continue; }
+        if ((rc = num_of(i, "--temp-every", n, 1, 86400)) < 0) return std::nullopt;
+        if (rc == 0) { c.cc.temp_sec = static_cast<int>(n); continue; }
+        if ((rc = num_of(i, "--zfs-every", n, 1, 86400)) < 0) return std::nullopt;
+        if (rc == 0) { c.cc.zfs_sec = static_cast<int>(n); continue; }
+        if ((rc = num_of(i, "--smart-every", n, 1, 86400)) < 0) return std::nullopt;
+        if (rc == 0) { c.cc.smart_sec = static_cast<int>(n); continue; }
 
         if (auto v = value_of(i, "--web-dir"))
         {
@@ -144,18 +151,29 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
     return c;
 }
 
-// sampling loop on the shared event loop: collect, publish to websocket
-// subscribers, append to storage, then sleep
-cobalt::task<void> collector_loop(collector_config cc, store &st, feed &fd)
+namespace {
+
+cobalt::task<void> sleep_secs(int sec)
 {
-    collector col(cc);
+    asio::steady_timer timer(co_await cobalt::this_coro::executor);
+    timer.expires_after(std::chrono::seconds(std::max(sec, 1)));
+    co_await timer.async_wait(cobalt::use_op);
+}
+
+// One independent sampler: fetch -> push to websocket sinks -> queue for
+// the disk writer -> sleep. Slow sources (smartctl/zpool) therefore never
+// delay the fast procfs group.
+template <typename Fetch>
+cobalt::task<void> sampler_loop(int period_sec, store &st, feed &fd,
+                                Fetch fetch)
+{
     for (;;)
     {
         try
         {
-            Sample s = co_await col.collect();
-            fd.publish(s);
-            co_await st.append(s);
+            auto batch = co_await fetch();
+            fd.publish(batch);
+            st.submit(std::move(batch));
         }
         catch (const boost::system::system_error &e)
         {
@@ -167,11 +185,11 @@ cobalt::task<void> collector_loop(collector_config cc, store &st, feed &fd)
         {
             std::cerr << std::format("nasmon: collect failed: {}\n", e.what());
         }
-        asio::steady_timer timer(co_await cobalt::this_coro::executor);
-        timer.expires_after(std::chrono::seconds(std::max(cc.interval_sec, 1)));
-        co_await timer.async_wait(cobalt::use_op);
+        co_await sleep_secs(period_sec);
     }
 }
+
+}  // namespace
 
 }  // namespace nasmon
 
@@ -186,9 +204,11 @@ try
     }
     nasmon::nasmon_config &c = *cfg;
 
-    // keep roughly the last 12h in memory for instant API answers
+    // keep roughly the last 12h of records in memory; each interval emits
+    // up to 7 typed records, so scale the ring by the type count
     const std::size_t ring_capacity =
-        std::max<std::size_t>(600, static_cast<std::size_t>(43200 / c.cc.interval_sec));
+        std::max<std::size_t>(8192,
+            static_cast<std::size_t>(43200 / std::max(c.cc.interval_sec, 1)) * 8);
 
     const auto ex = co_await nasmon::cobalt::this_coro::executor;
     auto st = std::make_shared<nasmon::store>(ex, c.data_dir, c.keep_days,
@@ -196,12 +216,35 @@ try
     auto fd = std::make_shared<nasmon::feed>();
     c.hc.interval_sec = c.cc.interval_sec;
 
-    // Both tasks stay owned by co_main: on SIGTERM/SIGINT cobalt cancels
-    // co_main, gather forwards the cancellation and joins both children
-    // before the shared store/feed are released. Detaching the collector
-    // would leave it running after store is destroyed (use-after-free).
-    co_await nasmon::cobalt::gather(nasmon::collector_loop(c.cc, *st, *fd),
-                                    nasmon::serve_http(c.hc, st, fd));
+    nasmon::collector col(c.cc);
+    auto fast_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
+        co_return col.collect_fast();
+    };
+    auto proc_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
+        std::vector<nasmon::TypedSample> batch;
+        batch.push_back(col.collect_proc());
+        co_return batch;
+    };
+    auto temp_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
+        std::vector<nasmon::TypedSample> batch;
+        batch.push_back(co_await col.collect_temp());
+        co_return batch;
+    };
+    auto zfs_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
+        std::vector<nasmon::TypedSample> batch;
+        batch.push_back(co_await col.collect_zfs());
+        co_return batch;
+    };
+
+    // Everything stays owned by co_main: on SIGTERM/SIGINT cobalt cancels
+    // co_main, gather forwards the cancellation and joins all children
+    // before the shared store/feed are released.
+    co_await nasmon::cobalt::gather(
+        nasmon::sampler_loop(c.cc.interval_sec, *st, *fd, fast_fetch),
+        nasmon::sampler_loop(c.cc.proc_sec, *st, *fd, proc_fetch),
+        nasmon::sampler_loop(c.cc.temp_sec, *st, *fd, temp_fetch),
+        nasmon::sampler_loop(c.cc.zfs_sec, *st, *fd, zfs_fetch),
+        st->run_writer(), nasmon::serve_http(c.hc, st, fd));
     co_return 0;
 }
 catch (const std::exception &e)

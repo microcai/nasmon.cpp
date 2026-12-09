@@ -6,13 +6,13 @@ const $ = id => document.getElementById(id);
 const rangeSecs = [600, 3600, 21600, 86400];
 let range = 3600;
 let interval = 5;
-let prevSample = null;   // for delta-based metrics
-let history = [];        // ascending by ts
+let history = [];        // typed records, ascending by ts
+let latest = {};         // type -> newest record
 let meta = {};
 let ws = null;
 let wsRetry = 0;
 let cmdId = 0;
-let lastTs = 0;          // newest sample already rendered
+let lastTs = {};         // type -> newest ts already rendered
 let pingTimer = 0;
 let firstOpen = true;
 
@@ -39,12 +39,13 @@ async function jget(url) {
   return r.json();
 }
 
-// cpu busy % between two consecutive samples (jiffie deltas)
+// cpu busy % between two consecutive cpu records (jiffie deltas)
 function cpuBusy(cur, prev) {
   if (!prev) return null;
-  let total = 0, idle = 0;
-  for (let i = 0; i < 8; i++) total += cur.cpu[i] - prev.cpu[i];
-  idle = (cur.cpu[3] + cur.cpu[4]) - (prev.cpu[3] + prev.cpu[4]);
+  const a = cur.data.cpu, b = prev.data.cpu;
+  let total = 0;
+  for (let i = 0; i < 8; i++) total += a[i] - b[i];
+  const idle = (a[3] + a[4]) - (b[3] + b[4]);
   if (total <= 0) return 0;
   return Math.max(0, Math.min(100, 100 * (1 - idle / total)));
 }
@@ -55,8 +56,9 @@ function netRate(cur, prev) {
   if (!prev) return null;
   const dt = cur.ts - prev.ts;
   if (dt <= 0) return null;
-  const rx = sumBy(cur.net, n => n.rx) - sumBy(prev.net, n => n.rx);
-  const tx = sumBy(cur.net, n => n.tx) - sumBy(prev.net, n => n.tx);
+  const c = cur.data.devices, p = prev.data.devices;
+  const rx = sumBy(c, n => n.rx) - sumBy(p, n => n.rx);
+  const tx = sumBy(c, n => n.tx) - sumBy(p, n => n.tx);
   return { rx: Math.max(0, rx) / dt, tx: Math.max(0, tx) / dt };
 }
 
@@ -64,8 +66,9 @@ function ioRate(cur, prev) {
   if (!prev) return null;
   const dt = cur.ts - prev.ts;
   if (dt <= 0) return null;
-  const rd = sumBy(cur.disks, d => d.rd) - sumBy(prev.disks, d => d.rd);
-  const wr = sumBy(cur.disks, d => d.wr) - sumBy(prev.disks, d => d.wr);
+  const c = cur.data.devices, p = prev.data.devices;
+  const rd = sumBy(c, d => d.rd) - sumBy(p, d => d.rd);
+  const wr = sumBy(c, d => d.wr) - sumBy(p, d => d.wr);
   return { rd: Math.max(0, rd) * 512 / dt, wr: Math.max(0, wr) * 512 / dt };
 }
 
@@ -191,13 +194,19 @@ function drawChart(chart) {
 
 // ---------------------------------------------------------- data plumbing
 
+// typed records of one kind, in arrival order (monotonic per type)
+function recordsOf(type) {
+  return history.filter(r => r.type === type);
+}
+
 // temperature-history chart: one series per sensor, rebuilt from history
 function rebuildTempSeries() {
+  const temps = recordsOf("temp");
   const labels = [];
   const seen = new Set();
-  for (const s of history)
-    for (const t of s.temps)
-      if (!seen.has(t.label)) { seen.add(t.label); labels.push(t.label); }
+  for (const r of temps)
+    for (const s of r.data.sensors)
+      if (!seen.has(s.label)) { seen.add(s.label); labels.push(s.label); }
 
   const prevOn = new Map(charts.temp.series.map(x => [x.name, x.on]));
   charts.temp.series = labels.map((l, i) => ({
@@ -207,9 +216,9 @@ function rebuildTempSeries() {
     on: prevOn.has(l) ? prevOn.get(l) : undefined,
   }));
   const byLabel = new Map(charts.temp.series.map(x => [x.name, x]));
-  for (const s of history)
-    for (const t of s.temps)
-      byLabel.get(t.label)?.pts.push({ t: s.ts, v: t.c });
+  for (const r of temps)
+    for (const s of r.data.sensors)
+      byLabel.get(s.label)?.pts.push({ t: r.ts, v: s.c });
 
   // first load: enable the three hottest sensors so the chart isn't empty
   if (prevOn.size === 0 && charts.temp.series.length) {
@@ -219,61 +228,91 @@ function rebuildTempSeries() {
   }
 }
 
-// rebuild all derived series from the full history array
+// rebuild all derived series from the full typed record array
 function rebuildSeries() {
   charts.cpu.series[0].pts = [];
   charts.mem.series[0].pts = [];
   charts.net.series.forEach(s => s.pts = []);
   charts.io.series.forEach(s => s.pts = []);
-  for (let i = 0; i < history.length; i++) {
-    const s = history[i], p = i > 0 ? history[i - 1] : null;
-    const cpu = cpuBusy(s, p);
-    if (cpu !== null) charts.cpu.series[0].pts.push({ t: s.ts, v: cpu });
-    if (s.mem_total > 0)
-      charts.mem.series[0].pts.push({ t: s.ts, v: 100 * (s.mem_total - s.mem_avail) / s.mem_total });
-    const net = netRate(s, p);
-    if (net) {
-      charts.net.series[0].pts.push({ t: s.ts, v: net.rx });
-      charts.net.series[1].pts.push({ t: s.ts, v: net.tx });
-    }
-    const io = ioRate(s, p);
-    if (io) {
-      charts.io.series[0].pts.push({ t: s.ts, v: io.rd });
-      charts.io.series[1].pts.push({ t: s.ts, v: io.wr });
+
+  const cpu = recordsOf("cpu");
+  for (let i = 1; i < cpu.length; i++) {
+    const v = cpuBusy(cpu[i], cpu[i - 1]);
+    if (v !== null) charts.cpu.series[0].pts.push({ t: cpu[i].ts, v });
+  }
+
+  for (const r of recordsOf("ram")) {
+    const d = r.data;
+    if (d.total > 0)
+      charts.mem.series[0].pts.push({ t: r.ts, v: 100 * (d.total - d.avail) / d.total });
+  }
+
+  const net = recordsOf("net");
+  for (let i = 1; i < net.length; i++) {
+    const r = netRate(net[i], net[i - 1]);
+    if (r) {
+      charts.net.series[0].pts.push({ t: net[i].ts, v: r.rx });
+      charts.net.series[1].pts.push({ t: net[i].ts, v: r.tx });
     }
   }
+
+  const disk = recordsOf("disk");
+  for (let i = 1; i < disk.length; i++) {
+    const r = ioRate(disk[i], disk[i - 1]);
+    if (r) {
+      charts.io.series[0].pts.push({ t: disk[i].ts, v: r.rd });
+      charts.io.series[1].pts.push({ t: disk[i].ts, v: r.wr });
+    }
+  }
+
   rebuildTempSeries();
 }
 
-function appendSample(s) {
-  history.push(s);
-  const cutoff = s.ts - range - 5;
-  while (history.length && history[0].ts < cutoff) history.shift();
-  const p = history.length >= 2 ? history[history.length - 2] : null;
-  const cpu = cpuBusy(s, p);
-  if (cpu !== null) charts.cpu.series[0].pts.push({ t: s.ts, v: cpu });
-  if (s.mem_total > 0)
-    charts.mem.series[0].pts.push({ t: s.ts, v: 100 * (s.mem_total - s.mem_avail) / s.mem_total });
-  const net = netRate(s, p);
-  if (net) {
-    charts.net.series[0].pts.push({ t: s.ts, v: net.rx });
-    charts.net.series[1].pts.push({ t: s.ts, v: net.tx });
+// replace the whole dataset (initial load, range switch, reconnect)
+function resetFromRecords(batch) {
+  history = (batch || []).slice().sort((a, b) => a.ts - b.ts);
+  latest = {};
+  lastTs = {};
+  for (const r of history) {
+    if (!r || !r.type || !r.ts) continue;
+    lastTs[r.type] = r.ts;
+    latest[r.type] = r;
   }
-  const io = ioRate(s, p);
-  if (io) {
-    charts.io.series[0].pts.push({ t: s.ts, v: io.rd });
-    charts.io.series[1].pts.push({ t: s.ts, v: io.wr });
+}
+
+// merge one pushed sample array; records arrive per type and per interval
+function appendRecords(batch) {
+  let added = false;
+  for (const r of batch) {
+    if (!r || !r.type || !r.ts) continue;
+    if (r.ts <= (lastTs[r.type] || 0)) continue;
+    lastTs[r.type] = r.ts;
+    latest[r.type] = r;
+    history.push(r);
+    added = true;
   }
-  for (const t of s.temps)
-    charts.temp.series.find(x => x.name === t.label)?.pts.push({ t: s.ts, v: t.c });
+  if (!added) return;
+
+  const cutoff = Date.now() / 1000 - range - 5;
+  history = history.filter(r => r.ts >= cutoff);
+
+  rebuildSeries();
+  renderTables();
+  redrawAll();
 }
 
 // ---------------------------------------------------------------- tables
 
-function renderTables(s) {
+function renderTables() {
+  const pools = latest.zfs?.data?.pools || [];
+  const sensors = latest.temp?.data?.sensors || [];
+  const procs = latest.proc?.data?.procs || [];
+  const cpu = latest.cpu?.data;
+  const ram = latest.ram?.data;
+
   // pools
   const tb = $("pools").querySelector("tbody");
-  tb.innerHTML = s.pools.map(p => {
+  tb.innerHTML = pools.map(p => {
     const cls = p.cap >= 90 ? "crit" : p.cap >= 80 ? "warn" : "";
     const health = p.health.toLowerCase();
     return `<tr>
@@ -289,7 +328,7 @@ function renderTables(s) {
   // nvme -> bay disks -> other disks -> board sensors
   // each label belongs to its FIRST matching group only
   const tmax = {};
-  for (const t of s.temps) {
+  for (const t of sensors) {
     const key = t.label;
     if (!(key in tmax) || t.c > tmax[key]) tmax[key] = t.c;
   }
@@ -320,18 +359,18 @@ function renderTables(s) {
   $("temp-now").textContent = hottest ? `最热 ${hottest[0]} ${hottest[1].toFixed(0)}°C` : "";
 
   // procs
-  $("procs").querySelector("tbody").innerHTML = s.procs.map(p =>
+  $("procs").querySelector("tbody").innerHTML = procs.map(p =>
     `<tr><td>${p.comm}</td><td>${p.pid}</td><td>${fmtPct(p.cpu)}</td><td>${fmtBytes(p.rss)}</td></tr>`
   ).join("") || `<tr><td colspan="4" style="color:var(--muted)">–</td></tr>`;
 
   // header stats
-  $("load").textContent = s.load.map(x => x.toFixed(2)).join(" / ");
-  $("uptime").textContent = fmtUptime(s.uptime);
+  $("load").textContent = cpu ? cpu.load.map(x => x.toFixed(2)).join(" / ") : "–";
+  $("uptime").textContent = cpu ? fmtUptime(cpu.uptime) : "–";
 
-  const bad = s.pools.filter(p => p.health !== "ONLINE");
+  const bad = pools.filter(p => p.health !== "ONLINE");
   $("health").textContent = bad.length
     ? `⚠ ${bad.map(p => `${p.name}:${p.health}`).join("  ")}`
-    : "所有池 ONLINE";
+    : (pools.length ? "所有池 ONLINE" : "无 ZFS 池");
   $("health").style.color = bad.length ? "var(--orange)" : "var(--muted)";
 
   // card corner values
@@ -339,7 +378,7 @@ function renderTables(s) {
   $("cpu-now").textContent = lastCpu ? fmtPct(lastCpu.v) : "";
   const lastMem = charts.mem.series[0].pts.at(-1);
   $("mem-now").textContent = lastMem
-    ? fmtPct(lastMem.v) + " · " + fmtBytes(s.mem_total - s.mem_avail) : "";
+    ? fmtPct(lastMem.v) + (ram ? " · " + fmtBytes(ram.total - ram.avail) : "") : "";
   const lastNet = charts.net.series[0].pts.at(-1);
   const lastTx = charts.net.series[1].pts.at(-1);
   $("net-now").textContent = lastNet
@@ -355,12 +394,10 @@ function redrawAll() { Object.values(charts).forEach(drawChart); }
 // ---------------------------------------------------------------- main
 
 async function loadHistory() {
-  const samples = await jget(`/api/history?seconds=${range}&points=1200`);
-  history = samples;
+  const batch = await jget(`/api/history?seconds=${range}&points=1200`);
+  resetFromRecords(batch);
   rebuildSeries();
-  const last = history[history.length - 1];
-  if (last) renderTables(last);
-  lastTs = last ? last.ts : 0;
+  renderTables();
   redrawAll();
 }
 
@@ -412,6 +449,12 @@ function connect() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
 
+    // data frames are JSON arrays of typed records
+    if (Array.isArray(msg)) {
+      appendRecords(msg);
+      return;
+    }
+
     if (msg.type === "hello") {
       meta = msg.meta || meta;
       if (meta.hostname) $("hostname").textContent = meta.hostname;
@@ -419,13 +462,6 @@ function connect() {
         interval = meta.interval;
         $("interval").textContent = interval;
       }
-    } else if (msg.type === "sample") {
-      const s = msg.data;
-      if (!s || !s.ts || s.ts <= lastTs) return;
-      lastTs = s.ts;
-      appendSample(s);
-      renderTables(s);
-      redrawAll();
     } else if (msg.type === "error") {
       console.warn("ws error:", msg.code, msg.message);
     }

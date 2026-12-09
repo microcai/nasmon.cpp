@@ -7,6 +7,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace nasmon {
 
@@ -14,10 +15,12 @@ namespace cobalt = boost::cobalt;
 
 struct collector_config
 {
-    int interval_sec = 5;    // sampling period
-    int top_n = 8;           // process top-N size
-    int zfs_every = 6;       // run `zpool list` every N samples (~30s @ 5s)
-    int smart_every = 12;    // refresh smartctl fallback temps every N samples
+    int interval_sec = 5;   // cpu/ram/net/disk cadence
+    int proc_sec = 10;      // process top-N cadence
+    int temp_sec = 30;      // temperature record cadence
+    int zfs_sec = 30;       // zpool list cadence
+    int smart_sec = 60;     // smartctl fallback cache TTL
+    int top_n = 8;          // process top-N size
 };
 
 // One process, no shell ever: external commands (zpool, smartctl) are
@@ -27,22 +30,26 @@ class collector
 public:
     explicit collector(const collector_config &cfg) : cfg_(cfg) {}
 
-    // gather one full sample; missing sources are skipped
-    cobalt::task<Sample> collect();
+    // cheap procfs sources, emitted together every interval
+    std::vector<TypedSample> collect_fast();
+
+    // per-source records with independent cadences
+    TypedSample collect_proc();
+    cobalt::task<TypedSample> collect_temp();
+    cobalt::task<TypedSample> collect_zfs();
 
 private:
     collector_config cfg_;
-    unsigned tick_ = 0;
-    long hz_ = 100;
 
+    // process cpu% needs the previous pass
     std::unordered_map<u32, u64> prev_proc_cpu_;  // pid -> utime+stime jiffies
     double prev_ts_ = 0;
 
-    std::vector<Pool> last_pools_;
-    bool zpool_failed_logged_ = false;
-
+    // smartctl fallback temps, refreshed at most every smart_sec
     std::unordered_map<std::string, i32> smart_temps_;  // "sda" -> mcelsius
+    u64 last_smart_ = 0;
     bool smartctl_failed_logged_ = false;
+    bool zpool_failed_logged_ = false;
 };
 
 }  // namespace nasmon

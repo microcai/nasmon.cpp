@@ -1,4 +1,4 @@
-// nasmon — store.cpp : per-day binary ring files + in-memory ring
+// nasmon — store.cpp : per-day typed-record files + in-memory ring
 #include "store.hpp"
 
 #include <algorithm>
@@ -13,8 +13,10 @@
 #include <iostream>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <boost/asio/stream_file.hpp>
+#include <unordered_map>
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/system/system_error.hpp>
 
 namespace nasmon {
 
@@ -31,7 +33,7 @@ std::string read_hostname()
     return buf;
 }
 
-bool read_all(int fd, std::string &out, std::size_t n)
+bool read_exact(int fd, std::string &out, std::size_t n)
 {
     out.clear();
     out.reserve(n);
@@ -46,29 +48,39 @@ bool read_all(int fd, std::string &out, std::size_t n)
     return true;
 }
 
-// parse records out of a fully-read day file body (after the 8-byte header)
-void parse_records(std::string_view body, u64 from, bool clamp_to_mem_oldest,
-                   u64 mem_oldest, std::vector<Sample> &out)
+bool read_whole(int fd, std::string &out)
+{
+    out.clear();
+    char buf[65536];
+    for (;;)
+    {
+        const ssize_t r = ::read(fd, buf, sizeof(buf));
+        if (r < 0)
+            return false;
+        if (r == 0)
+            return true;
+        out.append(buf, static_cast<std::size_t>(r));
+    }
+}
+
+// scan records out of a file body (header already stripped)
+void parse_records(std::string_view body, u64 from, u64 to,
+                   std::vector<TypedSample> &out)
 {
     std::size_t pos = 0;
-    while (pos + 4 <= body.size())
+    while (pos + record_header_size <= body.size())
     {
-        u32 len = 0;
-        std::memcpy(&len, body.data() + pos, 4);
-        pos += 4;
-        if (len == 0 || len > (1u << 24) || pos + len > body.size())
+        const std::size_t before = pos;
+        std::optional<TypedSample> rec;
+        if (!decode_record(body, pos, rec) || pos <= before)
             break;  // corrupt tail: stop reading this file
-        Sample s;
-        if (decode_payload(body.substr(pos, len), s) && s.ts >= from &&
-            (!clamp_to_mem_oldest || s.ts < mem_oldest))
-            out.push_back(std::move(s));
-        pos += len;
+        if (rec && rec->ts >= from && rec->ts < to)
+            out.push_back(std::move(*rec));
     }
 }
 
 // co_await the full content of one day file — asio::stream_file rides the
-// io_uring backend (cobalt built from source with BOOST_ASIO_HAS_IO_URING),
-// so history reads never block the event loop
+// io_uring backend, so history reads never block the event loop
 cobalt::task<std::string> read_file_async(const asio::any_io_executor &ex,
                                           const std::string &path)
 {
@@ -90,12 +102,33 @@ cobalt::task<std::string> read_file_async(const asio::any_io_executor &ex,
     co_return out;
 }
 
+std::string file_header_bytes()
+{
+    std::string head;
+    const u32 m = file_magic, v = format_version;
+    const u64 reserved = 0;
+    head.append(reinterpret_cast<const char *>(&m), sizeof(m));
+    head.append(reinterpret_cast<const char *>(&v), sizeof(v));
+    head.append(reinterpret_cast<const char *>(&reserved), sizeof(reserved));
+    return head;
+}
+
+bool header_ok(std::string_view head)
+{
+    if (head.size() < file_header_size)
+        return false;
+    u32 magic = 0, version = 0;
+    std::memcpy(&magic, head.data(), 4);
+    std::memcpy(&version, head.data() + 4, 4);
+    return magic == file_magic && version == format_version;
+}
+
 }  // namespace
 
 store::store(asio::any_io_executor ex, std::string data_dir, int keep_days,
              std::size_t max_ring)
     : ex_(std::move(ex)), dir_(std::move(data_dir)), keep_days_(keep_days),
-      max_ring_(max_ring), hostname_(read_hostname())
+      max_ring_(max_ring), wake_(ex_), hostname_(read_hostname())
 {
     std::filesystem::create_directories(dir_);
     prune_old_files();
@@ -117,7 +150,7 @@ cobalt::task<bool> store::open_day_file(u64 ts)
     if (file_ && fd_day_ == day)
         co_return true;
 
-    // day rollover: close yesterday's file first, then enforce retention
+    // day rollover: close the previous file first, then enforce retention
     const bool had_file = file_.has_value();
     file_.reset();
     fd_day_ = 0;
@@ -126,33 +159,34 @@ cobalt::task<bool> store::open_day_file(u64 ts)
 
     const std::string path = dir_ + "/" + day_name(day);
 
-    // header validation is a one-off async read at rollover: an existing
-    // file must carry the right magic/version, otherwise we rewrite it
     bool need_header = true;
+    bool existing = false;
     {
         asio::stream_file probe(ex_);
         boost::system::error_code oec;
         probe.open(path, asio::file_base::read_only, oec);
         if (!oec)
         {
-            char head[8];
+            existing = true;
+            char head[file_header_size];
             auto [ec, n] = co_await probe.async_read_some(
                 asio::buffer(head), asio::as_tuple(cobalt::use_op));
-            if (!ec && n == 8)
-            {
-                u32 magic = 0, ver = 0;
-                std::memcpy(&magic, head, 4);
-                std::memcpy(&ver, head + 4, 4);
-                need_header = !(magic == file_magic && ver == format_version);
-            }
+            if (!ec && n == file_header_size && header_ok(std::string_view(head, n)))
+                need_header = false;
         }
     }
 
+    // An existing file with a foreign/corrupt header is disposable
+    // monitoring data: truncate it instead of appending a second header
+    // in the middle of the stream.
+    asio::file_base::flags flags =
+        asio::file_base::write_only | asio::file_base::create;
+    flags = flags | (existing && need_header ? asio::file_base::truncate
+                                            : asio::file_base::append);
+
     asio::stream_file f(ex_);
     boost::system::error_code oec;
-    f.open(path, asio::file_base::write_only | asio::file_base::append |
-                    asio::file_base::create,
-             oec);
+    f.open(path, flags, oec);
     if (oec)
     {
         std::cerr << std::format("nasmon: cannot open {}: {}\n", path,
@@ -163,10 +197,7 @@ cobalt::task<bool> store::open_day_file(u64 ts)
 
     if (need_header)
     {
-        std::string head;
-        const u32 m = file_magic, v = format_version;
-        head.append(reinterpret_cast<const char *>(&m), 4);
-        head.append(reinterpret_cast<const char *>(&v), 4);
+        const std::string head = file_header_bytes();
         auto [ec, n] = co_await asio::async_write(
             f, asio::buffer(head), asio::as_tuple(cobalt::use_op));
         if (ec || n != head.size())
@@ -181,37 +212,95 @@ cobalt::task<bool> store::open_day_file(u64 ts)
     co_return true;
 }
 
-cobalt::task<void> store::append(const Sample &s)
+void store::submit(std::vector<TypedSample> batch)
 {
-    const std::string payload = encode_payload(s);
-    std::string rec;
-    const u32 len = static_cast<u32>(payload.size());
-    rec.append(reinterpret_cast<const char *>(&len), 4);
-    rec += payload;
+    if (batch.empty())
+        return;
 
-    // publish to the in-memory ring first so /api/current never waits on IO
     {
         std::lock_guard lk(mu_);
-        ring_.push_back(s);
+        for (auto &rec : batch)
+        {
+            ring_.push_back(rec);
+            write_q_.push_back(std::move(rec));
+        }
         while (ring_.size() > max_ring_)
             ring_.pop_front();
+        while (write_q_.size() > max_ring_)
+            write_q_.pop_front();
     }
 
-    if (!(co_await open_day_file(s.ts)))
-        co_return;
-
-    auto [ec, n] = co_await asio::async_write(
-        *file_, asio::buffer(rec), asio::as_tuple(cobalt::use_op));
-    if (ec)
-        std::cerr << std::format("nasmon: append failed: {}\n", ec.message());
-    else if (n != rec.size())
-        std::cerr << std::format("nasmon: short append: {} of {}\n", n, rec.size());
+    wake_.cancel();
 }
 
-Sample store::latest()
+cobalt::task<void> store::run_writer()
+{
+    try
+    {
+        for (;;)
+        {
+            std::optional<TypedSample> rec;
+            {
+                std::lock_guard lk(mu_);
+                if (!write_q_.empty())
+                {
+                    rec = std::move(write_q_.front());
+                    write_q_.pop_front();
+                }
+            }
+
+            if (rec)
+            {
+                if (!(co_await open_day_file(rec->ts)))
+                    continue;
+
+                std::string buf = encode_record(*rec);
+                auto [ec, n] = co_await asio::async_write(
+                    *file_, asio::buffer(buf), asio::as_tuple(cobalt::use_op));
+                if (ec == asio::error::operation_aborted)
+                    co_return;
+                if (ec)
+                    std::cerr << std::format("nasmon: write failed: {}\n",
+                                             ec.message());
+                else if (n != buf.size())
+                    std::cerr << std::format("nasmon: short write: {} of {}\n",
+                                             n, buf.size());
+                continue;
+            }
+
+            wake_.expires_at(std::chrono::steady_clock::time_point::max());
+            (void)co_await wake_.async_wait(asio::as_tuple(cobalt::use_op));
+        }
+    }
+    catch (const boost::system::system_error &e)
+    {
+        if (e.code() != asio::error::operation_aborted)
+            throw;
+    }
+}
+
+std::vector<TypedSample> store::latest()
 {
     std::lock_guard lk(mu_);
-    return ring_.empty() ? Sample{} : ring_.back();
+
+    bool seen[8] = {};
+    std::vector<TypedSample> out;
+    out.reserve(7);
+    for (auto it = ring_.rbegin(); it != ring_.rend() && out.size() < 7; ++it)
+    {
+        const auto t = static_cast<std::size_t>(it->type);
+        if (t < 8 && !seen[t])
+        {
+            seen[t] = true;
+            out.push_back(*it);
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const TypedSample &a,
+                                         const TypedSample &b) {
+        return a.ts < b.ts;
+    });
+    return out;
 }
 
 void store::load_history()
@@ -219,57 +308,40 @@ void store::load_history()
     // warm the ring with whatever recent data the day files still hold,
     // so charts are not empty right after a restart
     const u64 now = static_cast<u64>(::time(nullptr));
-    const u64 want_from = now >= 86400 ? now - 86400 : 0;  // ring ≈ last day
+    const u64 want_from = now >= 86400 ? now - 86400 : 0;
 
-    std::vector<Sample> loaded;
+    std::vector<TypedSample> loaded;
     for (u64 day = day_of(want_from); day <= day_of(now); ++day)
     {
         const std::string path = dir_ + "/" + day_name(day);
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0)
             continue;
+
         std::string head;
-        if (!read_all(fd, head, 8))
+        if (!read_exact(fd, head, file_header_size) ||
+            !header_ok(std::string_view(head)))
         {
             ::close(fd);
             continue;
         }
-        u32 magic = 0, ver = 0;
-        std::memcpy(&magic, head.data(), 4);
-        std::memcpy(&ver, head.data() + 4, 4);
-        if (magic != file_magic || ver != format_version)
-        {
-            ::close(fd);
-            continue;
-        }
-        for (;;)
-        {
-            std::string lenbuf;
-            if (!read_all(fd, lenbuf, 4))
-                break;
-            u32 len = 0;
-            std::memcpy(&len, lenbuf.data(), 4);
-            if (len == 0 || len > (1u << 24))
-                break;  // corrupt tail: stop reading this file
-            std::string payload;
-            if (!read_all(fd, payload, len))
-                break;
-            Sample s;
-            if (decode_payload(payload, s) && s.ts >= want_from)
-                loaded.push_back(std::move(s));
-        }
+
+        std::string body;
+        if (read_whole(fd, body))
+            parse_records(std::string_view(body).substr(file_header_size),
+                          want_from, now + 1, loaded);
         ::close(fd);
     }
 
     std::lock_guard lk(mu_);
-    for (auto &s : loaded)
+    for (auto &rec : loaded)
     {
-        ring_.push_back(std::move(s));
+        ring_.push_back(std::move(rec));
         while (ring_.size() > max_ring_)
             ring_.pop_front();
     }
     if (!ring_.empty())
-        std::cout << std::format("nasmon: warmed history with {} samples\n",
+        std::cout << std::format("nasmon: warmed history with {} records\n",
                                  ring_.size());
 }
 
@@ -309,59 +381,76 @@ void store::prune_old_files()
     ::closedir(d);
 }
 
-cobalt::task<std::vector<Sample>> store::query(u64 seconds, std::size_t max_points)
+cobalt::task<std::vector<TypedSample>> store::query(u64 seconds,
+                                                    std::size_t max_points)
 {
     const u64 now = static_cast<u64>(::time(nullptr));
+    // never scan more than the retention window, even if asked to
+    seconds = std::min<u64>(seconds, 30 * 86400);
     const u64 from = now > seconds ? now - seconds : 0;
 
-    std::deque<Sample> mem;
+    std::deque<TypedSample> mem;
     {
         std::lock_guard lk(mu_);
         mem = ring_;
     }
 
-    std::vector<Sample> out;
-    u64 mem_oldest = now + 1;
-    if (!mem.empty())
-        mem_oldest = mem.front().ts;
+    std::vector<TypedSample> out;
+    const u64 mem_end = mem.empty() ? now + 1 : mem.front().ts;
 
-    // disk part: read files covering [from, mem_oldest) — file IO is
-    // co_awaited through io_uring so the loop keeps serving other clients
-    if (from < mem_oldest)
+    // disk part: records older than the in-memory ring
+    if (from < mem_end)
     {
-        for (u64 day = day_of(from); day < day_of(std::max(mem_oldest, from)); ++day)
+        const u64 start_day = day_of(from);
+        const u64 end_day = day_of(mem_end - 1);
+        for (u64 day = start_day; day <= end_day; ++day)
         {
             const std::string body =
                 co_await read_file_async(ex_, dir_ + "/" + day_name(day));
-            if (body.size() <= 8)
+            if (body.size() <= file_header_size ||
+                !header_ok(std::string_view(body).substr(0, file_header_size)))
                 continue;
-            u32 magic = 0, ver = 0;
-            std::memcpy(&magic, body.data(), 4);
-            std::memcpy(&ver, body.data() + 4, 4);
-            if (magic != file_magic || ver != format_version)
-                continue;
-            parse_records(std::string_view(body).substr(8), from, !mem.empty(),
-                          mem_oldest, out);
+            parse_records(std::string_view(body).substr(file_header_size),
+                          from, mem_end, out);
         }
     }
 
-    for (auto &s : mem)
-        if (s.ts >= from)
-            out.push_back(std::move(s));
+    for (auto &rec : mem)
+        if (rec.ts >= from)
+            out.push_back(std::move(rec));
 
-    // downsample: stride so the client gets at most max_points
+    // downsample per record type: keep every stride-th record and always
+    // the newest one of each type
     if (max_points > 0 && out.size() > max_points)
     {
-        const std::size_t stride = (out.size() + max_points - 1) / max_points;
-        std::vector<Sample> thinned;
-        thinned.reserve(out.size() / stride + 2);
-        for (std::size_t i = 0; i < out.size(); i += stride)
-            thinned.push_back(std::move(out[i]));
-        // always keep the very last sample
-        if (thinned.back().ts != out.back().ts)
-            thinned.push_back(std::move(out.back()));
+        std::unordered_map<u16, std::size_t> total;
+        for (const auto &rec : out)
+            ++total[static_cast<u16>(rec.type)];
+
+        std::unordered_map<u16, std::size_t> stride, seen;
+        const std::size_t per_type =
+            std::max<std::size_t>(1, max_points / std::max<std::size_t>(1, total.size()));
+        for (const auto &[type, n] : total)
+            stride[type] = std::max<std::size_t>(1, (n + per_type - 1) / per_type);
+
+        std::vector<TypedSample> thinned;
+        thinned.reserve(out.size() / 4 + 16);
+        for (auto &rec : out)
+        {
+            const u16 type = static_cast<u16>(rec.type);
+            const std::size_t i = seen[type]++;
+            if (i % stride[type] == 0 || i + 1 == total[type])
+                thinned.push_back(std::move(rec));
+        }
         out = std::move(thinned);
     }
+
+    std::sort(out.begin(), out.end(),
+              [](const TypedSample &a, const TypedSample &b) {
+                  if (a.ts != b.ts)
+                      return a.ts < b.ts;
+                  return static_cast<u16>(a.type) < static_cast<u16>(b.type);
+              });
     co_return out;
 }
 

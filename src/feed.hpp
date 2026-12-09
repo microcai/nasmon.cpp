@@ -31,7 +31,8 @@ class feed
 public:
     void subscribe(feed_sink *sink) { sinks_.push_back(sink); }
     void unsubscribe(feed_sink *sink);
-    void publish(const Sample &s);
+    // one websocket frame = JSON array of typed samples
+    void publish(const std::vector<TypedSample> &samples);
     std::size_t subscribers() const { return sinks_.size(); }
 
 private:

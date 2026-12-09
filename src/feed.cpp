@@ -10,14 +10,19 @@ void feed::unsubscribe(feed_sink *sink)
     sinks_.erase(std::remove(sinks_.begin(), sinks_.end(), sink), sinks_.end());
 }
 
-void feed::publish(const Sample &s)
+void feed::publish(const std::vector<TypedSample> &samples)
 {
-    if (sinks_.empty())
+    if (sinks_.empty() || samples.empty())
         return;
 
-    std::string out = "{\"type\":\"sample\",\"data\":";
-    sample_to_json(out, s);
-    out += "}";
+    std::string out = "[";
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        if (i)
+            out += ',';
+        sample_to_json(out, samples[i]);
+    }
+    out += ']';
 
     auto frame = std::make_shared<const std::string>(std::move(out));
     for (auto *sink : sinks_)

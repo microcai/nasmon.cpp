@@ -1,23 +1,20 @@
 // nasmon — store.hpp
 //
-// Self-made on-disk ring: one file per UTC-day (`YYYYMMDD.nm`) inside the
-// data dir, samples appended as length-prefixed binary payloads. Files
-// older than keep_days are deleted. The most recent samples are also kept
-// in an in-memory ring so "current + recent" queries never touch disk.
+// v2 storage: one append-only file per UTC day (`YYYYMMDD.nm`), holding
+// typed records written by a single writer coroutine. Producers call
+// submit() (synchronous, non-blocking) and the writer drains the queue
+// with asio::stream_file / io_uring. Recent records are also kept in an
+// in-memory ring so current/history queries never touch disk.
 //
-// File format: u32 magic ('NMON'), u32 format version, then records:
-//   u32 payload_len | payload (see sample.hpp layout)
-//
-// IO model: both append() and query() run on the cobalt event loop and
-// use asio::stream_file backed by io_uring
-// (-DBOOST_ASIO_HAS_IO_URING), so file IO is co_awaited instead of
-// blocking HTTP clients or the collector timer.
+// File format: 16-byte header (magic, version, reserved) followed by
+// 16-byte-aligned records — see sample.hpp.
 
 #pragma once
 
 #include "sample.hpp"
 
 #include <boost/asio.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/stream_file.hpp>
 #include <boost/cobalt.hpp>
 
@@ -37,19 +34,26 @@ class store
 public:
     // opens (or creates) today's file and loads recent history from disk
     // into the in-memory ring so the dashboard has history right after a
-    // restart; keeps max_ring samples in memory
+    // restart; keeps max_ring records in memory
     store(asio::any_io_executor ex, std::string data_dir, int keep_days,
           std::size_t max_ring);
 
     store(const store &) = delete;
     store &operator=(const store &) = delete;
 
-    cobalt::task<void> append(const Sample &s);  // co_awaited async append
-    Sample latest();                             // newest sample (may be empty)
+    // synchronous: publish to the ring + queue for the writer
+    void submit(std::vector<TypedSample> batch);
 
-    // history over the last `seconds`, downsampled to max_points entries;
+    // drains the write queue; owned by co_main and joined on shutdown
+    cobalt::task<void> run_writer();
+
+    // newest record of every type (may be empty before the first sample)
+    std::vector<TypedSample> latest();
+
+    // history over the last `seconds`, downsampled per type to max_points;
     // in-memory ring first, older day files co_awaited via io_uring
-    cobalt::task<std::vector<Sample>> query(u64 seconds, std::size_t max_points);
+    cobalt::task<std::vector<TypedSample>> query(u64 seconds,
+                                                 std::size_t max_points);
 
     std::string hostname() const { return hostname_; }
 
@@ -66,7 +70,9 @@ private:
     const std::size_t max_ring_;
 
     std::mutex mu_;
-    std::deque<Sample> ring_;
+    std::deque<TypedSample> ring_;
+    std::deque<TypedSample> write_q_;
+    asio::steady_timer wake_;
     std::optional<asio::stream_file> file_;
     u64 fd_day_ = 0;
 
