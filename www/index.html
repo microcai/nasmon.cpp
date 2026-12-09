@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nasmon</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2358a6ff'/%3E%3Cpath d='M4 11V5l4 4 4-4v6' stroke='%230d1117' stroke-width='2' fill='none'/%3E%3C/svg%3E">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 16 16" width="22" height="22"><rect width="16" height="16" rx="3" fill="#58a6ff"/><path d="M4 11V5l4 4 4-4v6" stroke="#0d1117" stroke-width="2" fill="none"/></svg>
+    <span id="hostname">nasmon</span>
+  </div>
+  <div class="header-stats">
+    <span class="stat">load <b id="load">–</b></span>
+    <span class="stat">uptime <b id="uptime">–</b></span>
+    <span class="stat" id="clock"></span>
+  </div>
+  <nav id="range-nav">
+    <button data-sec="600">10分</button>
+    <button data-sec="3600" class="active">1时</button>
+    <button data-sec="21600">6时</button>
+    <button data-sec="86400">24时</button>
+  </nav>
+</header>
+
+<main>
+  <section class="card">
+    <h2>CPU <span id="cpu-now" class="now"></span></h2>
+    <canvas id="chart-cpu"></canvas>
+  </section>
+  <section class="card">
+    <h2>内存 <span id="mem-now" class="now"></span></h2>
+    <canvas id="chart-mem"></canvas>
+  </section>
+  <section class="card">
+    <h2>网络 <span id="net-now" class="now"></span></h2>
+    <canvas id="chart-net"></canvas>
+  </section>
+  <section class="card">
+    <h2>磁盘 IO <span id="io-now" class="now"></span></h2>
+    <canvas id="chart-io"></canvas>
+  </section>
+
+  <section class="card">
+    <h2>ZFS 池</h2>
+    <table id="pools">
+      <thead><tr><th>池</th><th>容量</th><th>占用</th><th>碎片</th><th>健康</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="card wide">
+    <h2>温度历史 <span id="temp-now" class="now"></span></h2>
+    <canvas id="chart-temp"></canvas>
+    <div id="temp-chips" class="chip-row"></div>
+  </section>
+
+  <section class="card">
+    <h2>温度</h2>
+    <div id="temps"></div>
+  </section>
+
+  <section class="card">
+    <h2>进程 Top N</h2>
+    <table id="procs">
+      <thead><tr><th>进程</th><th>PID</th><th>CPU%</th><th>内存</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+</main>
+
+<footer>nasmon — 采样 <span id="interval">–</span>s · <span id="health"></span></footer>
+<script src="app.js"></script>
+</body>
+</html>
