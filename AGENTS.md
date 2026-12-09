@@ -1,0 +1,6 @@
+- 使用 cmake + ninja 构建项目
+- 使用自带的 boost 库 (third_party/boost_1_92_0)
+- 使用 boost.cobalt 把整个程序协程化
+- 使用 boost.asio 处理异步网络 I/O
+- 使用 boost.asio.stream_file 处理异步文件 I/O
+- 使用 boost.beast 处理 HTTP 协议
