@@ -9,6 +9,12 @@ let interval = 5;
 let prevSample = null;   // for delta-based metrics
 let history = [];        // ascending by ts
 let meta = {};
+let ws = null;
+let wsRetry = 0;
+let cmdId = 0;
+let lastTs = 0;          // newest sample already rendered
+let pingTimer = 0;
+let firstOpen = true;
 
 // ---------------------------------------------------------------- utils
 
@@ -354,17 +360,83 @@ async function loadHistory() {
   rebuildSeries();
   const last = history[history.length - 1];
   if (last) renderTables(last);
+  lastTs = last ? last.ts : 0;
   redrawAll();
 }
 
-async function tick() {
+// ------------------------------------------------------------- websocket
+
+function setConnState(state) {
+  const el = $("conn-status");
+  if (!el) return;
+  el.classList.remove("live", "retry");
+  el.classList.add(state);
+  el.textContent = state === "live" ? "实时" : "重连中";
+}
+
+function sendCmd(action, params) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({ type: "cmd", id: ++cmdId, action, params: params || {} }));
+}
+
+// no polling fallback: keep reconnecting with exponential backoff + jitter
+function scheduleReconnect() {
+  const delay = Math.min(30000, 1000 * Math.pow(2, Math.min(wsRetry, 5)))
+              + Math.floor(Math.random() * 500);
+  wsRetry++;
+  setTimeout(connect, delay);
+}
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
   try {
-    const s = await jget("/api/current");
-    if (!s.ts) return;
-    appendSample(s);
-    renderTables(s);
-    redrawAll();
-  } catch (e) { console.warn(e); }
+    ws = new WebSocket(proto + location.host + "/ws");
+  } catch (e) {
+    setConnState("retry");
+    scheduleReconnect();
+    return;
+  }
+
+  ws.onopen = () => {
+    wsRetry = 0;
+    setConnState("live");
+    // first open is covered by init(); later opens refill the gap
+    if (firstOpen) firstOpen = false;
+    else loadHistory();
+    sendCmd("ping");
+    clearInterval(pingTimer);
+    pingTimer = setInterval(() => sendCmd("ping"), 30000);
+  };
+
+  ws.onmessage = ev => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+
+    if (msg.type === "hello") {
+      meta = msg.meta || meta;
+      if (meta.hostname) $("hostname").textContent = meta.hostname;
+      if (meta.interval) {
+        interval = meta.interval;
+        $("interval").textContent = interval;
+      }
+    } else if (msg.type === "sample") {
+      const s = msg.data;
+      if (!s || !s.ts || s.ts <= lastTs) return;
+      lastTs = s.ts;
+      appendSample(s);
+      renderTables(s);
+      redrawAll();
+    } else if (msg.type === "error") {
+      console.warn("ws error:", msg.code, msg.message);
+    }
+  };
+
+  ws.onclose = () => {
+    clearInterval(pingTimer);
+    setConnState("retry");
+    scheduleReconnect();
+  };
+  ws.onerror = () => { /* onclose follows */ };
 }
 
 async function init() {
@@ -396,7 +468,7 @@ async function init() {
   });
 
   await loadHistory();
-  setInterval(tick, interval * 1000);
+  connect();
 }
 
 init();

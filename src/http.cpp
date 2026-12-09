@@ -4,6 +4,7 @@
 //   GET /api/meta                      host/version info
 //   GET /api/current                   newest sample
 //   GET /api/history?seconds=&points=  downsampled history
+//   GET /ws (Upgrade)                  websocket sample push + commands
 //   GET /<path>                        static file from web_dir (no "..")
 //
 // Everything Beast gives us over the previous 200-line hand-rolled
@@ -11,6 +12,8 @@
 // timeouts, and sendfile-backed static files (http::file_body).
 
 #include "http.hpp"
+
+#include "ws.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -20,7 +23,10 @@
 #include <format>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
+#include <sys/socket.h>
+#include <unordered_set>
 
 #include <boost/beast.hpp>
 
@@ -30,10 +36,38 @@ namespace asio = boost::asio;
 namespace cobalt = boost::cobalt;
 namespace beast = boost::beast;
 namespace http = beast::http;
+namespace websocket = beast::websocket;
 
 namespace {
 
 constexpr std::string_view server_name = "nasmon/1.0";
+constexpr std::size_t max_ws_clients = 32;
+
+// Tracks accepted connection fds so shutdown can wake every in-flight
+// read/write. Without this, a detached keep-alive or websocket coroutine
+// would keep io_context::run() alive forever after SIGTERM.
+class connection_registry
+{
+public:
+    void add(int fd) { fds_.insert(fd); }
+    void remove(int fd) { fds_.erase(fd); }
+    void shutdown_all() const
+    {
+        for (const int fd : fds_)
+            ::shutdown(fd, SHUT_RDWR);
+    }
+
+private:
+    std::unordered_set<int> fds_;
+};
+
+struct server_context
+{
+    http_config cfg;
+    std::shared_ptr<store> st;
+    std::shared_ptr<feed> fd;
+    std::shared_ptr<connection_registry> conns;
+};
 
 std::string_view mime_of(std::string_view path)
 {
@@ -119,9 +153,16 @@ cobalt::task<std::string> api_history(store &st, std::string_view target)
 
 // ---------------------------------------------------------------------------
 
-cobalt::task<void> handle_connection(beast::tcp_stream stream, store &st,
-                                     http_config cfg)
+cobalt::task<void> handle_connection(beast::tcp_stream stream,
+                                     server_context ctx, int fd)
 {
+    struct fd_guard
+    {
+        std::shared_ptr<connection_registry> reg;
+        int fd;
+        ~fd_guard() { reg->remove(fd); }
+    } guard{ctx.conns, fd};
+
     beast::flat_buffer buf;
     try
     {
@@ -148,14 +189,14 @@ cobalt::task<void> handle_connection(beast::tcp_stream stream, store &st,
             {
                 std::string body;
                 if (path == "/api/meta")
-                    body = api_meta(st, cfg);
+                    body = api_meta(*ctx.st, ctx.cfg);
                 else if (path == "/api/current")
                 {
-                    sample_to_json(body, st.latest());
+                    sample_to_json(body, ctx.st->latest());
                 }
                 else if (path == "/api/history")
                 {
-                    body = co_await api_history(st, target);
+                    body = co_await api_history(*ctx.st, target);
                 }
                 else
                 {
@@ -176,6 +217,43 @@ cobalt::task<void> handle_connection(beast::tcp_stream stream, store &st,
                 continue;
             }
 
+            // ---- websocket: hand the upgraded connection to a session
+            if (path == "/ws")
+            {
+                if (!websocket::is_upgrade(req))
+                {
+                    co_await http::async_write(
+                        stream,
+                        text_response(http::status::upgrade_required, "text/plain",
+                                      "websocket upgrade required",
+                                      req.version()),
+                        cobalt::use_op);
+                    if (!req.keep_alive())
+                        break;
+                    continue;
+                }
+                if (ctx.fd->subscribers() >= max_ws_clients)
+                {
+                    co_await http::async_write(
+                        stream,
+                        text_response(http::status::service_unavailable,
+                                      "text/plain", "too many websocket clients",
+                                      req.version()),
+                        cobalt::use_op);
+                    if (!req.keep_alive())
+                        break;
+                    continue;
+                }
+                // the keep-alive read deadline must not leak into the
+                // websocket session: Beast's own idle timer takes over,
+                // otherwise the pending read dies 30s after the upgrade
+                stream.expires_never();
+                co_await run_websocket(std::move(stream), std::move(req),
+                                       ctx.st->hostname(), ctx.cfg.interval_sec,
+                                       ctx.fd);
+                co_return;
+            }
+
             // ---- static file
             if (path.find("..") != std::string::npos)
             {
@@ -191,7 +269,7 @@ cobalt::task<void> handle_connection(beast::tcp_stream stream, store &st,
                                   : path;
             if (!rel.empty() && rel[0] == '/')
                 rel.erase(0, 1);
-            const std::string full = cfg.web_dir + "/" + rel;
+            const std::string full = ctx.cfg.web_dir + "/" + rel;
 
             http::response<http::file_body> file_res{
                 http::status::ok, req.version()};
@@ -238,21 +316,23 @@ cobalt::task<void> handle_connection(beast::tcp_stream stream, store &st,
 // times; multiple workers can be pending on the same acceptor
 // concurrently, so a burst of connections is accepted with N operations
 // already submitted instead of re-submitting after each one
-cobalt::task<void> accept_worker(asio::ip::tcp::acceptor &acc, store &st,
-                                 http_config cfg)
+cobalt::task<void> accept_worker(asio::ip::tcp::acceptor &acc, server_context ctx)
 {
     for (;;)
     {
         asio::ip::tcp::socket sock(co_await cobalt::this_coro::executor);
         co_await acc.async_accept(sock, cobalt::use_op);
+        const int fd = sock.native_handle();
+        ctx.conns->add(fd);
         beast::tcp_stream stream(std::move(sock));
         cobalt::spawn(co_await cobalt::this_coro::executor,
-                      handle_connection(std::move(stream), st, cfg),
+                      handle_connection(std::move(stream), ctx, fd),
                       asio::detached);
     }
 }
 
-cobalt::task<void> serve_http(http_config cfg, store &st)
+cobalt::task<void> serve_http(http_config cfg, std::shared_ptr<store> st,
+                              std::shared_ptr<feed> fd)
 {
     asio::ip::tcp::acceptor acc(co_await cobalt::this_coro::executor);
     const asio::ip::tcp::endpoint ep(asio::ip::address_v6::any(), cfg.port);
@@ -273,12 +353,21 @@ cobalt::task<void> serve_http(http_config cfg, store &st)
                              cfg.port, cfg.web_dir)
               << std::flush;
 
+    server_context ctx{std::move(cfg), std::move(st), std::move(fd),
+                       std::make_shared<connection_registry>()};
+
+    // On cancellation (SIGTERM/SIGINT) wake every live connection so the
+    // detached handlers finish before co_main releases store/feed.
+    struct shutdown_guard
+    {
+        std::shared_ptr<connection_registry> reg;
+        ~shutdown_guard() { reg->shutdown_all(); }
+    } guard{ctx.conns};
+
     // multiple accept operations pending simultaneously; gather never
     // completes because the workers loop forever
-    co_await cobalt::gather(accept_worker(acc, st, cfg),
-                            accept_worker(acc, st, cfg),
-                            accept_worker(acc, st, cfg),
-                            accept_worker(acc, st, cfg));
+    co_await cobalt::gather(accept_worker(acc, ctx), accept_worker(acc, ctx),
+                            accept_worker(acc, ctx), accept_worker(acc, ctx));
 }
 
 }  // namespace nasmon

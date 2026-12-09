@@ -19,6 +19,7 @@
 //   www/             dashboard (plain html/js/css, no external assets)
 
 #include "collect.hpp"
+#include "feed.hpp"
 #include "http.hpp"
 #include "store.hpp"
 
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <format>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -44,14 +46,14 @@ struct nasmon_config
 {
     collector_config cc;
     http_config hc;
-    std::string data_dir = "/var/lib/nasmon";
+    std::string data_dir = "/var/cache/nasmon";
     int keep_days = 30;
 };
 
 void print_usage(std::ostream &os)
 {
     os << std::format(
-        "Usage: nasmon [--port 8787] [--web-dir ./www] [--data-dir /var/lib/nasmon]\n"
+        "Usage: nasmon [--port 8787] [--web-dir ./www] [--data-dir /var/cache/nasmon]\n"
         "              [--interval 5] [--keep-days 30] [--top-n 8]\n"
         "              [--zfs-every 6] [--smart-every 12]\n"
         "\n"
@@ -142,15 +144,18 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
     return c;
 }
 
-// sampling loop on the shared event loop: collect + append, then sleep
-cobalt::task<void> collector_loop(collector_config cc, store &st)
+// sampling loop on the shared event loop: collect, publish to websocket
+// subscribers, append to storage, then sleep
+cobalt::task<void> collector_loop(collector_config cc, store &st, feed &fd)
 {
     collector col(cc);
     for (;;)
     {
         try
         {
-            co_await st.append(co_await col.collect());
+            Sample s = co_await col.collect();
+            fd.publish(s);
+            co_await st.append(s);
         }
         catch (const boost::system::system_error &e)
         {
@@ -186,15 +191,17 @@ try
         std::max<std::size_t>(600, static_cast<std::size_t>(43200 / c.cc.interval_sec));
 
     const auto ex = co_await nasmon::cobalt::this_coro::executor;
-    nasmon::store st(ex, c.data_dir, c.keep_days, ring_capacity);
+    auto st = std::make_shared<nasmon::store>(ex, c.data_dir, c.keep_days,
+                                             ring_capacity);
+    auto fd = std::make_shared<nasmon::feed>();
     c.hc.interval_sec = c.cc.interval_sec;
 
     // Both tasks stay owned by co_main: on SIGTERM/SIGINT cobalt cancels
     // co_main, gather forwards the cancellation and joins both children
-    // before `st` goes out of scope. Detaching the collector would leave it
-    // running after store is destroyed (use-after-free on shutdown).
-    co_await nasmon::cobalt::gather(nasmon::collector_loop(c.cc, st),
-                                    nasmon::serve_http(c.hc, st));
+    // before the shared store/feed are released. Detaching the collector
+    // would leave it running after store is destroyed (use-after-free).
+    co_await nasmon::cobalt::gather(nasmon::collector_loop(c.cc, *st, *fd),
+                                    nasmon::serve_http(c.hc, st, fd));
     co_return 0;
 }
 catch (const std::exception &e)

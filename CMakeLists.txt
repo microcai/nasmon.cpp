@@ -34,5 +34,7 @@ add_executable(nasmon
     src/sample.cpp
     src/collect.cpp
     src/store.cpp
-    src/http.cpp)
+    src/http.cpp
+    src/feed.cpp
+    src/ws.cpp)
 target_link_libraries(nasmon PRIVATE Boost::cobalt Boost::asio ${LIBURING})

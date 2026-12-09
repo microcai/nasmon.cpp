@@ -39,6 +39,19 @@ header {
 .header-stats { display: flex; gap: 18px; color: var(--muted); flex: 1; }
 .header-stats b { color: var(--text); font-weight: 500; }
 
+.conn::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+.conn.live::before { background: var(--green); }
+.conn.retry::before { background: var(--orange); }
+
 #range-nav { display: flex; gap: 4px; }
 #range-nav button {
   background: transparent;

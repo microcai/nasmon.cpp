@@ -1,11 +1,13 @@
 // nasmon — http.hpp
 #pragma once
 
+#include "feed.hpp"
 #include "store.hpp"
 
 #include <boost/asio.hpp>
 #include <boost/cobalt.hpp>
 
+#include <memory>
 #include <string>
 
 namespace nasmon {
@@ -20,8 +22,11 @@ struct http_config
     int interval_sec = 5;
 };
 
-// serves the dashboard (static files from web_dir) and the JSON API until
-// the process is terminated; runs forever on the cobalt main executor
-cobalt::task<void> serve_http(http_config cfg, store &st);
+// serves the dashboard (static files from web_dir), the JSON API and the
+// websocket push channel until the process is terminated; runs forever on
+// the cobalt main executor. store/feed are shared so in-flight connection
+// coroutines stay safe during shutdown.
+cobalt::task<void> serve_http(http_config cfg, std::shared_ptr<store> st,
+                              std::shared_ptr<feed> fd);
 
 }  // namespace nasmon

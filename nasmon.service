@@ -8,7 +8,7 @@ ExecStart=/opt/nasmon/bin/nasmon --port 8787 --web-dir /root/nasmon-cpp/www --da
 Restart=on-failure
 RestartSec=3
 # runs as root: zpool/smartctl need block-device access; the binary never
-# spawns a shell and writes only under /var/lib/nasmon
+# spawns a shell and writes only under /var/cache/nasmon
 
 [Install]
 WantedBy=multi-user.target
