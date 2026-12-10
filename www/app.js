@@ -84,7 +84,7 @@ const charts = {
   io:  { el: "chart-io", pct: false, series: [
     { name: "读", color: "#a371f7", pts: [] },
     { name: "写", color: "#f778ba", pts: [] } ] },
-  temp: { el: "chart-temp", pct: false, unit: "°C", noLegend: true, series: [] },
+  temp: { el: "chart-temp", pct: false, unit: "°C", noLegend: true, noFill: true, series: [] },
 };
 
 function niceMax(v) {
@@ -149,6 +149,24 @@ function drawChart(chart) {
   for (const s of chart.series) {
     if (s.on === false || s.pts.length === 0) continue;
     // area
+    if (!chart.noFill) {
+      ctx.beginPath();
+      let started = false;
+      for (const p of s.pts) {
+        if (p.t < t0) continue;
+        if (!started) { ctx.moveTo(X(p.t), Y(p.v)); started = true; }
+        else ctx.lineTo(X(p.t), Y(p.v));
+      }
+      if (!started) continue;
+      const lastX = X(s.pts[s.pts.length - 1].t);
+      ctx.lineTo(lastX, padT + ch);
+      const firstPt = s.pts.find(p => p.t >= t0) || s.pts[0];
+      ctx.lineTo(Math.max(X(firstPt.t), padL), padT + ch);
+      ctx.closePath();
+      ctx.fillStyle = s.color + "22";
+      ctx.fill();
+    }
+    // line
     ctx.beginPath();
     let started = false;
     for (const p of s.pts) {
@@ -157,21 +175,6 @@ function drawChart(chart) {
       else ctx.lineTo(X(p.t), Y(p.v));
     }
     if (!started) continue;
-    const lastX = X(s.pts[s.pts.length - 1].t);
-    ctx.lineTo(lastX, padT + ch);
-    const firstPt = s.pts.find(p => p.t >= t0) || s.pts[0];
-    ctx.lineTo(Math.max(X(firstPt.t), padL), padT + ch);
-    ctx.closePath();
-    ctx.fillStyle = s.color + "22";
-    ctx.fill();
-    // line
-    ctx.beginPath();
-    started = false;
-    for (const p of s.pts) {
-      if (p.t < t0) continue;
-      if (!started) { ctx.moveTo(X(p.t), Y(p.v)); started = true; }
-      else ctx.lineTo(X(p.t), Y(p.v));
-    }
     ctx.strokeStyle = s.color;
     ctx.lineWidth = 1.5;
     ctx.stroke();
