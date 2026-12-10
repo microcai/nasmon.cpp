@@ -364,22 +364,25 @@ cobalt::task<void> serve_http(http_config cfg, std::shared_ptr<store> st,
 {
     const auto ex = co_await cobalt::this_coro::executor;
 
-    // ---- tcp listener (optional to fail when a unix socket is configured)
+    // ---- tcp listener (optional; only unix socket when tcp_enabled is false)
     asio::ip::tcp::acceptor tcp_acc(ex);
-    const asio::ip::tcp::endpoint ep(asio::ip::address_v6::any(), cfg.port);
-    bool tcp_ok = true;
-    try
+    bool tcp_ok = false;
+    if (cfg.tcp_enabled)
     {
-        tcp_acc.open(ep.protocol());
-        tcp_acc.set_option(asio::socket_base::reuse_address(true));
-        tcp_acc.bind(ep);
-        tcp_acc.listen();
-    }
-    catch (const std::exception &e)
-    {
-        std::cerr << std::format("nasmon: cannot listen on port {}: {}\n", cfg.port,
-                                 e.what());
-        tcp_ok = false;
+        const asio::ip::tcp::endpoint ep(asio::ip::address_v6::any(), cfg.port);
+        try
+        {
+            tcp_acc.open(ep.protocol());
+            tcp_acc.set_option(asio::socket_base::reuse_address(true));
+            tcp_acc.bind(ep);
+            tcp_acc.listen();
+            tcp_ok = true;
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << std::format("nasmon: cannot listen on port {}: {}\n",
+                                     cfg.port, e.what());
+        }
     }
 
     // ---- unix socket listener (disabled when the path is empty)

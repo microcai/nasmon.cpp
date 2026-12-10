@@ -59,7 +59,8 @@ void print_usage(std::ostream &os)
         "              [--zfs-every 30] [--smart-every 60]\n"
         "              [--keep-days 30] [--top-n 8]\n"
         "\n"
-        "  --port        TCP listen port for the dashboard/API (default 8787)\n"
+        "  --port        TCP listen port (default 8787, or none if --unix-socket\n"
+        "                is given without --port)\n"
         "  --unix-socket also listen on this unix domain socket path\n"
         "  --interval    cpu/ram/net/disk sampling period in seconds (1..3600)\n"
         "  --proc-every  process top-N period in seconds\n"
@@ -112,6 +113,7 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         return 0;
     };
 
+    bool port_given = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string_view arg = argv[i];
@@ -121,7 +123,12 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         long n = 0;
         int rc = 0;
         if ((rc = num_of(i, "--port", n, 1, 65535)) < 0) return std::nullopt;
-        if (rc == 0) { c.hc.port = static_cast<unsigned short>(n); continue; }
+        if (rc == 0)
+        {
+            c.hc.port = static_cast<unsigned short>(n);
+            port_given = true;
+            continue;
+        }
         if ((rc = num_of(i, "--interval", n, 1, 3600)) < 0) return std::nullopt;
         if (rc == 0) { c.cc.interval_sec = static_cast<int>(n); continue; }
         if ((rc = num_of(i, "--keep-days", n, 0, 36500)) < 0) return std::nullopt;
@@ -156,6 +163,12 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         std::cerr << std::format("nasmon: unknown or incomplete argument: {}\n", arg);
         return std::nullopt;
     }
+
+    // unix socket alone replaces the implicit default port; an explicit
+    // --port always keeps the TCP listener alongside it
+    if (!port_given && !c.hc.unix_socket.empty())
+        c.hc.tcp_enabled = false;
+
     return c;
 }
 
