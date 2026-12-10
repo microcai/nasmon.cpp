@@ -29,20 +29,23 @@
 
 <main>
   <section class="card">
-    <h2>CPU <span id="cpu-now" class="now"></span></h2>
-    <canvas id="chart-cpu"></canvas>
+    <h2>CPU / 内存 <span id="cpumem-now" class="now"></span></h2>
+    <canvas id="chart-cpumem"></canvas>
   </section>
   <section class="card">
-    <h2>内存 <span id="mem-now" class="now"></span></h2>
-    <canvas id="chart-mem"></canvas>
+    <h2>磁盘 IO <span id="io-now" class="now"></span></h2>
+    <canvas id="chart-io"></canvas>
   </section>
   <section class="card">
     <h2>网络 <span id="net-now" class="now"></span></h2>
     <canvas id="chart-net"></canvas>
   </section>
   <section class="card">
-    <h2>磁盘 IO <span id="io-now" class="now"></span></h2>
-    <canvas id="chart-io"></canvas>
+    <h2>进程 Top N</h2>
+    <table id="procs">
+      <thead><tr><th>进程</th><th>PID</th><th>CPU%</th><th>内存</th></tr></thead>
+      <tbody></tbody>
+    </table>
   </section>
 
   <section class="card">
@@ -79,14 +82,6 @@
   <section class="card">
     <h2>温度</h2>
     <div id="temps"></div>
-  </section>
-
-  <section class="card">
-    <h2>进程 Top N</h2>
-    <table id="procs">
-      <thead><tr><th>进程</th><th>PID</th><th>CPU%</th><th>内存</th></tr></thead>
-      <tbody></tbody>
-    </table>
   </section>
 </main>
 

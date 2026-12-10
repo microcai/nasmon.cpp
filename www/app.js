@@ -86,8 +86,9 @@ function sumRate(keys, field, scale = 1) {
 
 // series: [{name, color, pts: [{t, v}]}]
 const charts = {
-  cpu: { el: "chart-cpu", pct: true, series: [ { name: "占用", color: "#58a6ff", pts: [] } ] },
-  mem: { el: "chart-mem", pct: true, series: [ { name: "已用", color: "#d29922", pts: [] } ] },
+  cpumem: { el: "chart-cpumem", pct: true, series: [
+    { name: "CPU", color: "#58a6ff", pts: [] },
+    { name: "内存", color: "#d29922", pts: [] } ] },
   net: { el: "chart-net", pct: false, series: [
     { name: "接收", color: "#3fb950", pts: [] },
     { name: "发送", color: "#f78166", pts: [] } ] },
@@ -216,19 +217,18 @@ function drawChart(chart) {
 
 // rebuild all derived series from the grouped history
 function rebuildSeries() {
-  charts.cpu.series[0].pts = [];
-  charts.mem.series[0].pts = [];
+  charts.cpumem.series.forEach(s => s.pts = []);
   charts.net.series.forEach(s => s.pts = []);
   charts.io.series.forEach(s => s.pts = []);
 
   for (const k of seriesKeys("cpu"))
     for (const p of history[k].points)
-      charts.cpu.series[0].pts.push({ t: p.ts, v: p.data.busy });
+      charts.cpumem.series[0].pts.push({ t: p.ts, v: p.data.busy });
 
   for (const k of seriesKeys("ram"))
     for (const p of history[k].points)
       if (p.data.total > 0)
-        charts.mem.series[0].pts.push({ t: p.ts, v: 100 * (p.data.total - p.data.avail) / p.data.total });
+        charts.cpumem.series[1].pts.push({ t: p.ts, v: 100 * (p.data.total - p.data.avail) / p.data.total });
 
   charts.net.series[0].pts = sumRate(seriesKeys("net"), "rx");
   charts.net.series[1].pts = sumRate(seriesKeys("net"), "tx");
@@ -283,7 +283,7 @@ function appendRecords(batch) {
     if (!r || !r.type || !r.ts) continue;
     const key = r.entity ? `${r.type}:${r.entity}:${r.source}` : r.type;
     if (!history[key]) {
-      const known = meta.series.find(s => s.key === key);
+      const known = (meta.series || []).find(s => s.key === key);
       history[key] = {
         kind: r.type, entity: r.entity || "",
         display: known ? known.display : (r.entity || r.type),
@@ -484,12 +484,13 @@ function renderTables() {
   $("health").style.color = bad.length ? "var(--orange)" : "var(--muted)";
 
   // card corner values
-  const lastCpu = charts.cpu.series[0].pts.at(-1);
-  $("cpu-now").textContent = lastCpu ? fmtPct(lastCpu.v) : "";
-  const lastMem = charts.mem.series[0].pts.at(-1);
+  const lastCpu = charts.cpumem.series[0].pts.at(-1);
+  const lastMem = charts.cpumem.series[1].pts.at(-1);
   const ramRec = latestOf("ram");
-  $("mem-now").textContent = lastMem
-    ? fmtPct(lastMem.v) + (ramRec ? " · " + fmtBytes(ramRec.data.total - ramRec.data.avail) : "") : "";
+  $("cpumem-now").textContent = lastCpu
+    ? `CPU ${fmtPct(lastCpu.v)} · 内存 ${lastMem ? fmtPct(lastMem.v) : "–"}`
+      + (ramRec ? " · " + fmtBytes(ramRec.data.total - ramRec.data.avail) : "")
+    : "";
   const lastNet = charts.net.series[0].pts.at(-1);
   const lastTx = charts.net.series[1].pts.at(-1);
   $("net-now").textContent = lastNet
@@ -567,7 +568,8 @@ function connect() {
     }
 
     if (msg.type === "hello") {
-      meta = msg.meta || meta;
+      // hello only carries host info: merge it so /api/meta's series list survives
+      meta = { ...meta, ...(msg.meta || {}) };
       if (meta.hostname) $("hostname").textContent = meta.hostname;
       if (meta.interval) {
         interval = meta.interval;
