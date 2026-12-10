@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unordered_set>
 
 #include <boost/asio/local/stream_protocol.hpp>
@@ -399,6 +400,14 @@ cobalt::task<void> serve_http(http_config cfg, std::shared_ptr<store> st,
             unix_acc->bind(
                 asio::local::stream_protocol::endpoint(cfg.unix_socket));
             unix_acc->listen();
+            // connecting to a unix socket requires write permission on the
+            // socket inode; bind() applies the umask (usually 0755), which
+            // locks out nginx and other non-owner workers. fchmod() on a
+            // socket fd is a no-op here, so chmod the path instead.
+            if (::chmod(cfg.unix_socket.c_str(), 0666) != 0)
+                std::cerr << std::format(
+                    "nasmon: cannot chmod unix socket {}: {}\n",
+                    cfg.unix_socket, std::strerror(errno));
         }
         catch (const std::exception &e)
         {
