@@ -53,11 +53,14 @@ struct nasmon_config
 void print_usage(std::ostream &os)
 {
     os << std::format(
-        "Usage: nasmon [--port 8787] [--web-dir ./www] [--data-dir /var/cache/nasmon]\n"
+        "Usage: nasmon [--port 8787] [--unix-socket /run/nasmon.sock]\n"
+        "              [--web-dir ./www] [--data-dir /var/cache/nasmon]\n"
         "              [--interval 5] [--proc-every 10] [--temp-every 30]\n"
         "              [--zfs-every 30] [--smart-every 60]\n"
         "              [--keep-days 30] [--top-n 8]\n"
         "\n"
+        "  --port        TCP listen port for the dashboard/API (default 8787)\n"
+        "  --unix-socket also listen on this unix domain socket path\n"
         "  --interval    cpu/ram/net/disk sampling period in seconds (1..3600)\n"
         "  --proc-every  process top-N period in seconds\n"
         "  --temp-every  temperature record period in seconds\n"
@@ -137,6 +140,11 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         if (auto v = value_of(i, "--web-dir"))
         {
             c.hc.web_dir = *std::move(v);
+            continue;
+        }
+        if (auto v = value_of(i, "--unix-socket"))
+        {
+            c.hc.unix_socket = *std::move(v);
             continue;
         }
         if (auto v = value_of(i, "--data-dir"))

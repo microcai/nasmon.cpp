@@ -18,6 +18,7 @@ namespace cobalt = boost::cobalt;
 struct http_config
 {
     unsigned short port = 8787;
+    std::string unix_socket;  // empty = disabled
     std::string web_dir = "./www";
     int interval_sec = 5;
 };

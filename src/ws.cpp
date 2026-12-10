@@ -46,10 +46,11 @@ std::string_view js_string(const boost::json::value &v)
     return {s.data(), s.size()};
 }
 
+template <typename Stream>
 class ws_session final : public feed_sink
 {
 public:
-    ws_session(std::shared_ptr<feed> fd, beast::tcp_stream stream,
+    ws_session(std::shared_ptr<feed> fd, Stream stream,
                http::request<http::string_body> req, std::string hostname,
                int interval_sec)
         : feed_(std::move(fd)),
@@ -80,7 +81,7 @@ private:
     void handle_command(std::string_view text);
 
     std::shared_ptr<feed> feed_;
-    websocket::stream<beast::tcp_stream> ws_;
+    websocket::stream<Stream> ws_;
     asio::steady_timer wake_;
     http::request<http::string_body> req_;
     std::string hostname_;
@@ -91,7 +92,8 @@ private:
     bool closing_ = false;
 };
 
-void ws_session::enqueue_control(std::string msg)
+template <typename Stream>
+void ws_session<Stream>::enqueue_control(std::string msg)
 {
     if (control_.size() >= max_control_queue)
     {
@@ -104,8 +106,9 @@ void ws_session::enqueue_control(std::string msg)
     wake_.cancel();
 }
 
-void ws_session::reply_error(std::optional<u64> id, std::string code,
-                             std::string msg)
+template <typename Stream>
+void ws_session<Stream>::reply_error(std::optional<u64> id, std::string code,
+                                     std::string msg)
 {
     std::string out = "{\"type\":\"error\",\"id\":";
     out += std::to_string(id.value_or(0));
@@ -117,7 +120,8 @@ void ws_session::reply_error(std::optional<u64> id, std::string code,
     enqueue_control(std::move(out));
 }
 
-void ws_session::handle_command(std::string_view text)
+template <typename Stream>
+void ws_session<Stream>::handle_command(std::string_view text)
 {
     boost::system::error_code ec;
     const auto v = boost::json::parse(text, ec);
@@ -176,7 +180,8 @@ void ws_session::handle_command(std::string_view text)
     reply_error(id, "unknown_action", "unsupported action");
 }
 
-cobalt::task<void> ws_session::reader()
+template <typename Stream>
+cobalt::task<void> ws_session<Stream>::reader()
 {
     beast::flat_buffer buf;
     for (;;)
@@ -199,7 +204,8 @@ cobalt::task<void> ws_session::reader()
     }
 }
 
-cobalt::task<void> ws_session::writer()
+template <typename Stream>
+cobalt::task<void> ws_session<Stream>::writer()
 {
     for (;;)
     {
@@ -227,7 +233,8 @@ cobalt::task<void> ws_session::writer()
     }
 }
 
-cobalt::task<void> ws_session::run()
+template <typename Stream>
+cobalt::task<void> ws_session<Stream>::run()
 {
     try
     {
@@ -276,14 +283,25 @@ cobalt::task<void> ws_session::run()
 
 }  // namespace
 
+template <typename Stream>
 cobalt::task<void> run_websocket(
-    beast::tcp_stream stream, http::request<http::string_body> req,
+    Stream stream, http::request<http::string_body> req,
     std::string hostname, int interval_sec, std::shared_ptr<feed> fd)
 {
-    auto session = std::make_shared<ws_session>(
+    auto session = std::make_shared<ws_session<Stream>>(
         std::move(fd), std::move(stream), std::move(req), std::move(hostname),
         interval_sec);
     co_await session->run();
 }
+
+// http.cpp builds one session per stream flavour; the definition lives here
+// so the JSON envelope stays out of other translation units
+template cobalt::task<void> run_websocket<beast::tcp_stream>(
+    beast::tcp_stream, http::request<http::string_body>, std::string, int,
+    std::shared_ptr<feed>);
+template cobalt::task<void>
+run_websocket<beast::basic_stream<asio::local::stream_protocol>>(
+    beast::basic_stream<asio::local::stream_protocol>,
+    http::request<http::string_body>, std::string, int, std::shared_ptr<feed>);
 
 }  // namespace nasmon

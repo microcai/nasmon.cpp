@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -28,6 +29,7 @@
 #include <sys/socket.h>
 #include <unordered_set>
 
+#include <boost/asio/local/stream_protocol.hpp>
 #include <boost/beast.hpp>
 
 namespace nasmon {
@@ -39,6 +41,9 @@ namespace http = beast::http;
 namespace websocket = beast::websocket;
 
 namespace {
+
+using tcp_stream = beast::tcp_stream;
+using unix_stream = beast::basic_stream<asio::local::stream_protocol>;
 
 constexpr std::string_view server_name = "nasmon/1.0";
 constexpr std::size_t max_ws_clients = 32;
@@ -153,8 +158,8 @@ cobalt::task<std::string> api_history(store &st, std::string_view target)
 
 // ---------------------------------------------------------------------------
 
-cobalt::task<void> handle_connection(beast::tcp_stream stream,
-                                     server_context ctx, int fd)
+template <typename Stream>
+cobalt::task<void> handle_connection(Stream stream, server_context ctx, int fd)
 {
     struct fd_guard
     {
@@ -317,49 +322,99 @@ cobalt::task<void> handle_connection(beast::tcp_stream stream,
         std::cerr << std::format("nasmon: http: {}\n", e.what());
     }
     boost::system::error_code ec;
-    stream.socket().shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+    stream.socket().shutdown(Stream::socket_type::shutdown_both, ec);
 }
 
 // one accept worker: keeps exactly one async_accept in flight at all
 // times; multiple workers can be pending on the same acceptor
 // concurrently, so a burst of connections is accepted with N operations
 // already submitted instead of re-submitting after each one
-cobalt::task<void> accept_worker(asio::ip::tcp::acceptor &acc, server_context ctx)
+template <typename Stream>
+cobalt::task<void> accept_worker(
+    asio::basic_socket_acceptor<typename Stream::protocol_type> &acc,
+    server_context ctx)
 {
     for (;;)
     {
-        asio::ip::tcp::socket sock(co_await cobalt::this_coro::executor);
+        typename Stream::socket_type sock(co_await cobalt::this_coro::executor);
         co_await acc.async_accept(sock, cobalt::use_op);
         const int fd = sock.native_handle();
         ctx.conns->add(fd);
-        beast::tcp_stream stream(std::move(sock));
+        Stream stream(std::move(sock));
         cobalt::spawn(co_await cobalt::this_coro::executor,
-                      handle_connection(std::move(stream), ctx, fd),
+                      handle_connection<Stream>(std::move(stream), ctx, fd),
                       asio::detached);
     }
+}
+
+// four concurrent accepts on one listener; never completes
+template <typename Stream>
+cobalt::task<void> serve_acceptor(
+    asio::basic_socket_acceptor<typename Stream::protocol_type> acc,
+    server_context ctx)
+{
+    co_await cobalt::gather(accept_worker<Stream>(acc, ctx),
+                            accept_worker<Stream>(acc, ctx),
+                            accept_worker<Stream>(acc, ctx),
+                            accept_worker<Stream>(acc, ctx));
 }
 
 cobalt::task<void> serve_http(http_config cfg, std::shared_ptr<store> st,
                               std::shared_ptr<feed> fd)
 {
-    asio::ip::tcp::acceptor acc(co_await cobalt::this_coro::executor);
+    const auto ex = co_await cobalt::this_coro::executor;
+
+    // ---- tcp listener (optional to fail when a unix socket is configured)
+    asio::ip::tcp::acceptor tcp_acc(ex);
     const asio::ip::tcp::endpoint ep(asio::ip::address_v6::any(), cfg.port);
+    bool tcp_ok = true;
     try
     {
-        acc.open(ep.protocol());
-        acc.set_option(asio::socket_base::reuse_address(true));
-        acc.bind(ep);
-        acc.listen();
+        tcp_acc.open(ep.protocol());
+        tcp_acc.set_option(asio::socket_base::reuse_address(true));
+        tcp_acc.bind(ep);
+        tcp_acc.listen();
     }
     catch (const std::exception &e)
     {
         std::cerr << std::format("nasmon: cannot listen on port {}: {}\n", cfg.port,
                                  e.what());
-        co_return;
+        tcp_ok = false;
     }
-    std::cout << std::format("nasmon: serving on http://0.0.0.0:{} (web dir: {})\n",
-                             cfg.port, cfg.web_dir)
-              << std::flush;
+
+    // ---- unix socket listener (disabled when the path is empty)
+    std::optional<asio::local::stream_protocol::acceptor> unix_acc;
+    if (!cfg.unix_socket.empty())
+    {
+        try
+        {
+            // a previous instance may have left a stale socket file behind;
+            // bind() fails with EADDRINUSE unless it is removed first
+            std::remove(cfg.unix_socket.c_str());
+            unix_acc.emplace(ex);
+            unix_acc->open(asio::local::stream_protocol());
+            unix_acc->bind(
+                asio::local::stream_protocol::endpoint(cfg.unix_socket));
+            unix_acc->listen();
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << std::format("nasmon: cannot listen on unix socket {}: {}\n",
+                                     cfg.unix_socket, e.what());
+            unix_acc.reset();
+        }
+    }
+
+    if (!tcp_ok && !unix_acc)
+        co_return;
+
+    if (tcp_ok)
+        std::cout << std::format("nasmon: serving on http://0.0.0.0:{} (web dir: {})\n",
+                                 cfg.port, cfg.web_dir);
+    if (unix_acc)
+        std::cout << std::format("nasmon: serving on unix://{} (web dir: {})\n",
+                                 cfg.unix_socket, cfg.web_dir);
+    std::cout << std::flush;
 
     server_context ctx{std::move(cfg), std::move(st), std::move(fd),
                        std::make_shared<connection_registry>()};
@@ -374,8 +429,14 @@ cobalt::task<void> serve_http(http_config cfg, std::shared_ptr<store> st,
 
     // multiple accept operations pending simultaneously; gather never
     // completes because the workers loop forever
-    co_await cobalt::gather(accept_worker(acc, ctx), accept_worker(acc, ctx),
-                            accept_worker(acc, ctx), accept_worker(acc, ctx));
+    if (tcp_ok && unix_acc)
+        co_await cobalt::gather(serve_acceptor<tcp_stream>(std::move(tcp_acc), ctx),
+                                serve_acceptor<unix_stream>(std::move(*unix_acc),
+                                                            ctx));
+    else if (tcp_ok)
+        co_await serve_acceptor<tcp_stream>(std::move(tcp_acc), ctx);
+    else
+        co_await serve_acceptor<unix_stream>(std::move(*unix_acc), ctx);
 }
 
 }  // namespace nasmon
