@@ -19,6 +19,7 @@ struct collector_config
     int proc_sec = 10;      // process top-N cadence
     int temp_sec = 30;      // temperature record cadence
     int zfs_sec = 30;       // zpool list cadence
+    int nfs_sec = 15;       // nfsd stats + client list cadence
     int smart_sec = 60;     // smartctl fallback cache TTL
     int top_n = 8;          // process top-N size
 };
@@ -35,6 +36,7 @@ public:
 
     // per-source records with independent cadences
     TypedSample collect_proc();
+    TypedSample collect_nfs();
     cobalt::task<TypedSample> collect_temp();
     cobalt::task<TypedSample> collect_zfs();
 

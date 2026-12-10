@@ -56,7 +56,7 @@ void print_usage(std::ostream &os)
         "Usage: nasmon [--port 8787] [--unix-socket /run/nasmon.sock]\n"
         "              [--web-dir ./www] [--data-dir /var/cache/nasmon]\n"
         "              [--interval 5] [--proc-every 10] [--temp-every 30]\n"
-        "              [--zfs-every 30] [--smart-every 60]\n"
+        "              [--zfs-every 30] [--nfs-every 15] [--smart-every 60]\n"
         "              [--keep-days 30] [--top-n 8]\n"
         "\n"
         "  --port        TCP listen port (default 8787, or none if --unix-socket\n"
@@ -66,6 +66,7 @@ void print_usage(std::ostream &os)
         "  --proc-every  process top-N period in seconds\n"
         "  --temp-every  temperature record period in seconds\n"
         "  --zfs-every   `zpool list` period in seconds\n"
+        "  --nfs-every   nfsd stats + client list period in seconds\n"
         "  --smart-every smartctl fallback cache TTL in seconds\n"
         "  --keep-days   delete data files older than this many days (0 = keep)\n");
 }
@@ -141,6 +142,8 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         if (rc == 0) { c.cc.temp_sec = static_cast<int>(n); continue; }
         if ((rc = num_of(i, "--zfs-every", n, 1, 86400)) < 0) return std::nullopt;
         if (rc == 0) { c.cc.zfs_sec = static_cast<int>(n); continue; }
+        if ((rc = num_of(i, "--nfs-every", n, 1, 86400)) < 0) return std::nullopt;
+        if (rc == 0) { c.cc.nfs_sec = static_cast<int>(n); continue; }
         if ((rc = num_of(i, "--smart-every", n, 1, 86400)) < 0) return std::nullopt;
         if (rc == 0) { c.cc.smart_sec = static_cast<int>(n); continue; }
 
@@ -226,7 +229,7 @@ try
     nasmon::nasmon_config &c = *cfg;
 
     // keep roughly the last 12h of records in memory; each interval emits
-    // up to 7 typed records, so scale the ring by the type count
+    // up to 8 typed records, so scale the ring by the type count
     const std::size_t ring_capacity =
         std::max<std::size_t>(8192,
             static_cast<std::size_t>(43200 / std::max(c.cc.interval_sec, 1)) * 8);
@@ -256,6 +259,11 @@ try
         batch.push_back(co_await col.collect_zfs());
         co_return batch;
     };
+    auto nfs_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
+        std::vector<nasmon::TypedSample> batch;
+        batch.push_back(col.collect_nfs());
+        co_return batch;
+    };
 
     // Everything stays owned by co_main: on SIGTERM/SIGINT cobalt cancels
     // co_main, gather forwards the cancellation and joins all children
@@ -265,6 +273,7 @@ try
         nasmon::sampler_loop(c.cc.proc_sec, *st, *fd, proc_fetch),
         nasmon::sampler_loop(c.cc.temp_sec, *st, *fd, temp_fetch),
         nasmon::sampler_loop(c.cc.zfs_sec, *st, *fd, zfs_fetch),
+        nasmon::sampler_loop(c.cc.nfs_sec, *st, *fd, nfs_fetch),
         st->run_writer(), nasmon::serve_http(c.hc, st, fd));
     co_return 0;
 }

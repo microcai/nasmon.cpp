@@ -179,6 +179,25 @@ td:last-child, th:last-child { padding-right: 0; }
 .temp.t-hot .value { color: var(--red); }
 .temp.t-ok .value { color: var(--green); }
 
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.mini {
+  display: flex;
+  flex-direction: column;
+  padding: 6px 10px;
+  background: #0d1117;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.mini .k { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.mini .v { font-size: 17px; font-weight: 600; }
+.mini.warn .v { color: var(--orange); }
+.mini.crit .v { color: var(--red); }
+
 footer {
   text-align: center;
   color: var(--muted);

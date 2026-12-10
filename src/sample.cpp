@@ -61,6 +61,7 @@ const char *type_name(SampleType t)
     case SampleType::temp: return "temp";
     case SampleType::zfs: return "zfs";
     case SampleType::proc: return "proc";
+    case SampleType::nfs: return "nfs";
     }
     return "unknown";
 }
@@ -69,7 +70,7 @@ std::optional<SampleType> type_from_name(std::string_view name)
 {
     for (const auto t : {SampleType::cpu, SampleType::ram, SampleType::net,
                          SampleType::disk, SampleType::temp, SampleType::zfs,
-                         SampleType::proc})
+                         SampleType::proc, SampleType::nfs})
         if (name == type_name(t))
             return t;
     return std::nullopt;
@@ -179,6 +180,57 @@ std::string encode_record(const TypedSample &s)
             put(data, e.pid);
             put(data, e.rss);
             put(data, e.cpu_pct);
+        }
+        break;
+    }
+    case SampleType::nfs:
+    {
+        const auto &d = std::get<NfsRecord>(s.data);
+        put(data, d.present);
+        put(data, d.threads);
+        put(data, d.full_cnt);
+        for (const auto v : d.th_hist)
+            put(data, v);
+        put(data, d.rc_hits);
+        put(data, d.rc_misses);
+        put(data, d.rc_nocache);
+        put(data, d.fh_stale);
+        put(data, d.fh_lookups);
+        put(data, d.fh_anon);
+        put(data, d.fh_dir_nocache);
+        put(data, d.fh_file_nocache);
+        put(data, d.io_read);
+        put(data, d.io_write);
+        put(data, d.rpc_calls);
+        put(data, d.rpc_badcalls);
+        put(data, d.rpc_badfmt);
+        put(data, d.rpc_badauth);
+        put(data, d.rpc_badclnt);
+        put(data, d.v3_calls);
+        put(data, d.v4_calls);
+
+        const u16 np = clamp_count(d.pools.size());
+        put(data, np);
+        for (u16 i = 0; i < np; ++i)
+        {
+            const auto &e = d.pools[i];
+            put(data, e.pool);
+            put(data, e.arrived);
+            put(data, e.enqueued);
+            put(data, e.woken);
+            put(data, e.timedout);
+        }
+
+        const u16 nc = clamp_count(d.clients.size());
+        put(data, nc);
+        for (u16 i = 0; i < nc; ++i)
+        {
+            const auto &e = d.clients[i];
+            put_chars(data, e.addr);
+            put_chars(data, e.name);
+            put(data, e.minor);
+            put(data, e.last_renew);
+            put(data, e.courtesy);
         }
         break;
     }
@@ -340,6 +392,55 @@ bool decode_record(std::string_view buf, std::size_t &pos,
                 !get(data, e.cpu_pct))
                 return false;
             e.comm[sizeof(e.comm) - 1] = '\0';
+        }
+        s.data = std::move(d);
+        break;
+    }
+    case SampleType::nfs:
+    {
+        NfsRecord d;
+        if (!get(data, d.present) || !get(data, d.threads) ||
+            !get(data, d.full_cnt))
+            return false;
+        for (auto &v : d.th_hist)
+            if (!get(data, v))
+                return false;
+        if (!get(data, d.rc_hits) || !get(data, d.rc_misses) ||
+            !get(data, d.rc_nocache) || !get(data, d.fh_stale) ||
+            !get(data, d.fh_lookups) || !get(data, d.fh_anon) ||
+            !get(data, d.fh_dir_nocache) || !get(data, d.fh_file_nocache) ||
+            !get(data, d.io_read) || !get(data, d.io_write) ||
+            !get(data, d.rpc_calls) || !get(data, d.rpc_badcalls) ||
+            !get(data, d.rpc_badfmt) || !get(data, d.rpc_badauth) ||
+            !get(data, d.rpc_badclnt) || !get(data, d.v3_calls) ||
+            !get(data, d.v4_calls))
+            return false;
+
+        u16 np = 0;
+        if (!get(data, np) || np > data.size() / 36)
+            return false;
+        d.pools.resize(np);
+        for (auto &e : d.pools)
+        {
+            if (!get(data, e.pool) || !get(data, e.arrived) ||
+                !get(data, e.enqueued) || !get(data, e.woken) ||
+                !get(data, e.timedout))
+                return false;
+        }
+
+        u16 nc = 0;
+        if (!get(data, nc) || nc > data.size() / 128)
+            return false;
+        d.clients.resize(nc);
+        for (auto &e : d.clients)
+        {
+            if (!get_bytes(data, e.addr, sizeof(e.addr)) ||
+                !get_bytes(data, e.name, sizeof(e.name)) ||
+                !get(data, e.minor) || !get(data, e.last_renew) ||
+                !get(data, e.courtesy))
+                return false;
+            e.addr[sizeof(e.addr) - 1] = '\0';
+            e.name[sizeof(e.name) - 1] = '\0';
         }
         s.data = std::move(d);
         break;
@@ -526,6 +627,77 @@ void sample_to_json(std::string &out, const TypedSample &s)
             out += ",\"rss\":";
             out += std::to_string(e.rss);
             out += std::format(",\"cpu\":{:.1f}}}", e.cpu_pct);
+        }
+        out += ']';
+        break;
+    }
+    case SampleType::nfs:
+    {
+        const auto &d = std::get<NfsRecord>(s.data);
+        out += "\"present\":";
+        out += std::to_string(d.present);
+        out += ",\"threads\":";
+        out += std::to_string(d.threads);
+        out += ",\"full_cnt\":";
+        out += std::to_string(d.full_cnt);
+        out += ",\"hist\":[";
+        for (int i = 0; i < 10; ++i)
+        {
+            if (i)
+                out += ',';
+            out += std::to_string(d.th_hist[i]);
+        }
+        out += ']';
+        out += std::format(
+            ",\"rc\":{{\"hits\":{},\"misses\":{},\"nocache\":{}}}", d.rc_hits,
+            d.rc_misses, d.rc_nocache);
+        out += std::format(
+            ",\"fh\":{{\"stale\":{},\"lookups\":{},\"anon\":{},"
+            "\"dir_nocache\":{},\"file_nocache\":{}}}",
+            d.fh_stale, d.fh_lookups, d.fh_anon, d.fh_dir_nocache,
+            d.fh_file_nocache);
+        out += std::format(",\"io\":{{\"read\":{},\"write\":{}}}", d.io_read,
+                           d.io_write);
+        out += std::format(
+            ",\"rpc\":{{\"calls\":{},\"badcalls\":{},\"badfmt\":{},"
+            "\"badauth\":{},\"badclnt\":{}}}",
+            d.rpc_calls, d.rpc_badcalls, d.rpc_badfmt, d.rpc_badauth,
+            d.rpc_badclnt);
+        out += ",\"v3\":";
+        out += std::to_string(d.v3_calls);
+        out += ",\"v4\":";
+        out += std::to_string(d.v4_calls);
+
+        out += ",\"pools\":[";
+        for (std::size_t i = 0; i < d.pools.size(); ++i)
+        {
+            const auto &e = d.pools[i];
+            if (i)
+                out += ',';
+            out += std::format(
+                "{{\"pool\":{},\"arrived\":{},\"enqueued\":{},\"woken\":{},"
+                "\"timedout\":{}}}",
+                e.pool, e.arrived, e.enqueued, e.woken, e.timedout);
+        }
+        out += ']';
+
+        out += ",\"clients\":[";
+        for (std::size_t i = 0; i < d.clients.size(); ++i)
+        {
+            const auto &e = d.clients[i];
+            if (i)
+                out += ',';
+            out += "{\"addr\":\"";
+            json_escape(out, field(e.addr));
+            out += "\",\"name\":\"";
+            json_escape(out, field(e.name));
+            out += "\",\"minor\":";
+            out += std::to_string(e.minor);
+            out += ",\"last_renew\":";
+            out += std::to_string(e.last_renew);
+            out += ",\"courtesy\":";
+            out += std::to_string(e.courtesy);
+            out += '}';
         }
         out += ']';
         break;

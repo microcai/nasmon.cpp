@@ -8,7 +8,8 @@
 
 - **单线程单事件循环**：C++23 协程（Boost.Cobalt）+ Asio io_uring，没有工作线程
 - **增量推送**：样本只序列化一次，经 `feed` 非阻塞分发给所有 WebSocket 订阅者；慢客户端只会丢自己的样本，不会拖慢采集
-- **独立采样周期**：CPU/内存/网络/磁盘、进程 Top-N、温度、ZFS 各自按节奏采集，慢源（smartctl/zpool）不阻塞快源
+- **独立采样周期**：CPU/内存/网络/磁盘、进程 Top-N、温度、ZFS、NFS 各自按节奏采集，慢源（smartctl/zpool）不阻塞快源
+- **NFS 服务监控**：读取内核 nfsd 统计（线程/请求/读写操作/回复缓存/陈旧句柄/RPC 错误/线程池排队压力）并列出 NFSv4 客户端会话，纯 procfs，无需 fork
 - **按天存储**：`/var/cache/nasmon/YYYYMMDD.nm`，可丢弃、可裁剪，内存 ring 保留近期数据供查询
 - **温度按盘位展示**：结合 udev `/dev/disk/by-bay`，`sdX` 会显示成 `exp-0-disk-N` 硬盘笼盘位
 - **零前端依赖**：`www/` 里是纯 HTML/CSS/JS + Canvas，无外部 CDN
@@ -22,6 +23,7 @@ flowchart LR
         A2["collect_proc<br/>进程 Top-N"]
         A3["collect_temp<br/>hwmon + smartctl"]
         A4["collect_zfs<br/>zpool list"]
+        A5["collect_nfs<br/>nfsd 统计 + 客户端"]
     end
 
     FS["procfs / sysfs"]
@@ -30,6 +32,7 @@ flowchart LR
     FS --> A1
     FS --> A2
     FS --> A3
+    FS --> A5
     EXT --> A3
     EXT --> A4
 
@@ -37,11 +40,13 @@ flowchart LR
     A2 --> FD
     A3 --> FD
     A4 --> FD
+    A5 --> FD
 
     A1 --> ST["store<br/>内存 ring + 写队列"]
     A2 --> ST
     A3 --> ST
     A4 --> ST
+    A5 --> ST
 
     FD --> WS["ws 会话<br/>增量推送 + 控制帧"]
     ST --> HTTP["HTTP API<br/>/api/meta /current /history"]
@@ -134,6 +139,7 @@ cmake --build build
 | `--proc-every` | `10` | 进程 Top-N 周期（秒） |
 | `--temp-every` | `30` | 温度记录周期（秒） |
 | `--zfs-every` | `30` | `zpool list` 周期（秒） |
+| `--nfs-every` | `15` | nfsd 统计与 NFSv4 客户端列表周期（秒） |
 | `--smart-every` | `60` | smartctl 温度缓存 TTL（秒） |
 | `--keep-days` | `30` | 数据文件保留天数，`0` 表示不清理 |
 | `--top-n` | `8` | 进程 Top-N 数量 |
@@ -148,7 +154,7 @@ cmake --build build
 | GET | `/ws` | WebSocket：样本推送 + 控制命令 |
 | GET | `/<path>` | `web_dir` 下的静态文件（拒绝 `..`） |
 
-样本 JSON 统一为 `{"type":"cpu","ts":1700000000,"data":{...}}`，`type` 取 `cpu/ram/net/disk/temp/zfs/proc`。
+样本 JSON 统一为 `{"type":"cpu","ts":1700000000,"data":{...}}`，`type` 取 `cpu/ram/net/disk/temp/zfs/proc/nfs`。
 
 WebSocket 协议：
 
@@ -201,7 +207,7 @@ sudo systemctl enable --now nasmon
 
 ## 前端说明
 
-- 四张实时曲线（CPU / 内存 / 网络 / 磁盘 IO）+ ZFS 池表 + 温度历史 + 温度列表 + 进程 Top-N
+- 四张实时曲线（CPU / 内存 / 网络 / 磁盘 IO）+ ZFS 池表 + NFS 服务健康与客户端会话 + 温度历史 + 温度列表 + 进程 Top-N
 - 温度历史按传感器分多条折线，点击下方色块可显示/隐藏；点击传感器标签只画线不填充面积
 - 时间范围（10 分 / 1 时 / 6 时 / 24 时）保存在 `localStorage` 的 `nasmon.range`，刷新页面自动恢复
 - 页面只使用 WebSocket 接收实时数据，断线后自动重连并用 `/api/history` 补齐历史，不再轮询

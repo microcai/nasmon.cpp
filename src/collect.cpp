@@ -589,6 +589,182 @@ std::tuple<int, u64, std::string_view> temp_sort_key(std::string_view label)
     return {3, 0, label};
 }
 
+// ---------------------------------------------------------------------------
+// NFS server (kernel nfsd) — all procfs, no fork needed
+// ---------------------------------------------------------------------------
+
+std::string_view unquote(std::string_view s)
+{
+    s = trim(s);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        s = s.substr(1, s.size() - 2);
+    return s;
+}
+
+// /proc/net/rpc/nfsd: one line per statistics group, whitespace fields.
+// See the kernel's knfsd-stats doc for the field order.
+void read_nfsd_stats(NfsRecord &rec)
+{
+    std::string text;
+    if (!read_file("/proc/net/rpc/nfsd", text))
+        return;  // nfsd module not loaded
+    rec.present = 1;
+
+    for (const auto line : split_lines(text))
+    {
+        const auto f = split_ws(line);
+        if (f.empty())
+            continue;
+        const auto u = [&](std::size_t i) -> u64 {
+            u64 v = 0;
+            if (i < f.size())
+                (void)parse_u64(f[i], v);
+            return v;
+        };
+        const auto key = f[0];
+        if (key == "rc" && f.size() >= 4)
+        {
+            rec.rc_hits = u(1);
+            rec.rc_misses = u(2);
+            rec.rc_nocache = u(3);
+        }
+        else if (key == "fh" && f.size() >= 6)
+        {
+            rec.fh_stale = u(1);
+            rec.fh_lookups = u(2);
+            rec.fh_anon = u(3);
+            rec.fh_dir_nocache = u(4);
+            rec.fh_file_nocache = u(5);
+        }
+        else if (key == "io" && f.size() >= 3)
+        {
+            // operation counts, not bytes: /proc/net/rpc/nfsd has no bytes
+            rec.io_read = u(1);
+            rec.io_write = u(2);
+        }
+        else if (key == "th" && f.size() >= 3)
+        {
+            rec.threads = static_cast<u32>(std::min<u64>(u(1), 0xFFFFFFFF));
+            rec.full_cnt = u(2);
+            // remaining fields: percent of time 0..9 threads were busy
+            for (std::size_t i = 3; i < f.size() && i - 3 < 10; ++i)
+            {
+                double pct = 0;
+                if (parse_f64(f[i], pct))
+                    rec.th_hist[i - 3] = static_cast<u32>(
+                        std::min(pct * 1000.0, 4294967295.0));
+            }
+        }
+        else if (key == "rpc" && f.size() >= 6)
+        {
+            rec.rpc_calls = u(1);
+            rec.rpc_badcalls = u(2);
+            rec.rpc_badfmt = u(3);
+            rec.rpc_badauth = u(4);
+            rec.rpc_badclnt = u(5);
+        }
+        else if (key == "proc3")  // f[1] is the procedure count, not a stat
+        {
+            for (std::size_t i = 2; i < f.size(); ++i)
+                rec.v3_calls += u(i);
+        }
+        else if (key == "proc4ops")  // f[1] is the operation count, not a stat
+        {
+            for (std::size_t i = 2; i < f.size(); ++i)
+                rec.v4_calls += u(i);
+        }
+    }
+}
+
+// /proc/fs/nfsd/pool_stats: first line is a '#' header naming the columns,
+// so map by name instead of trusting a fixed order across kernel versions.
+void read_pool_stats(NfsRecord &rec)
+{
+    std::string text;
+    if (!read_file("/proc/fs/nfsd/pool_stats", text))
+        return;
+
+    std::map<std::string, std::size_t> col;
+    for (const auto raw : split_lines(text))
+    {
+        std::string_view line = trim(raw);
+        if (line.empty())
+            continue;
+        if (line.front() == '#')
+        {
+            line.remove_prefix(1);
+            const auto h = split_ws(line);
+            for (std::size_t i = 0; i < h.size(); ++i)
+                col[std::string(h[i])] = i;
+            continue;
+        }
+        if (col.empty())
+            continue;
+        const auto f = split_ws(line);
+        const auto at = [&](std::string_view name) -> u64 {
+            const auto it = col.find(std::string(name));
+            if (it == col.end() || it->second >= f.size())
+                return 0;
+            u64 v = 0;
+            (void)parse_u64(f[it->second], v);
+            return v;
+        };
+        NfsPool p;
+        p.pool = static_cast<u32>(std::min<u64>(at("pool"), 0xFFFFFFFF));
+        p.arrived = at("packets-arrived");
+        p.enqueued = at("sockets-enqueued");
+        p.woken = at("threads-woken");
+        p.timedout = at("threads-timedout");
+        rec.pools.push_back(p);
+    }
+}
+
+// /proc/fs/nfsd/clients/<id>/info: YAML-ish "key: value" lines
+void read_nfs_clients(NfsRecord &rec)
+{
+    constexpr std::size_t max_clients = 256;
+    for (const auto &id : list_dir("/proc/fs/nfsd/clients"))
+    {
+        if (rec.clients.size() >= max_clients)
+            break;
+        std::string info;
+        if (!read_file("/proc/fs/nfsd/clients/" + id + "/info", info))
+            continue;
+
+        NfsClient c{};
+        for (const auto raw : split_lines(info))
+        {
+            const auto line = trim(raw);
+            const auto colon = line.find(':');
+            if (colon == std::string_view::npos)
+                continue;
+            const auto key = trim(line.substr(0, colon));
+            const auto val = trim(line.substr(colon + 1));
+            if (key == "address")
+                copy_field(c.addr, unquote(val));
+            else if (key == "name")
+                copy_field(c.name, unquote(val));
+            else if (key == "minor version")
+            {
+                u64 v = 0;
+                if (parse_u64(val, v))
+                    c.minor = static_cast<u32>(std::min<u64>(v, 0xFFFFFFFF));
+            }
+            else if (key == "seconds from last renew")
+            {
+                u64 v = 0;
+                if (parse_u64(val, v))
+                    c.last_renew = v;
+            }
+            else if (key == "status" && val == "courtesy")
+                c.courtesy = 1;
+        }
+        if (c.addr[0] == '\0' && c.name[0] == '\0')
+            continue;  // skip malformed/partial info
+        rec.clients.push_back(c);
+    }
+}
+
 }  // namespace
 
 std::vector<TypedSample> collector::collect_fast()
@@ -758,6 +934,21 @@ TypedSample collector::collect_proc()
     }
 
     return TypedSample{SampleType::proc, now, std::move(rec)};
+}
+
+TypedSample collector::collect_nfs()
+{
+    const u64 now = static_cast<u64>(::time(nullptr));
+
+    NfsRecord rec;
+    read_nfsd_stats(rec);
+    if (rec.present)  // no point probing nfsd's own fs when it is not loaded
+    {
+        read_pool_stats(rec);
+        read_nfs_clients(rec);
+    }
+
+    return TypedSample{SampleType::nfs, now, std::move(rec)};
 }
 
 cobalt::task<TypedSample> collector::collect_temp()

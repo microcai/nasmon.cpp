@@ -32,6 +32,17 @@ const fmtUptime = s => {
   const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600);
   return d ? `${d}天${h}时` : `${h}时${Math.floor(s % 3600 / 60)}分`;
 };
+const fmtNum = n => n == null ? "–"
+  : n >= 100 ? Math.round(n).toLocaleString()
+  : n.toFixed(n >= 10 ? 1 : 2);
+const fmtCount = n => n == null ? "–"
+  : n >= 1e9 ? (n / 1e9).toFixed(1) + "G"
+  : n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
+  : n >= 1e3 ? (n / 1e3).toFixed(1) + "k"
+  : String(n);
+// client names come from remote hosts: never inject them as raw HTML
+const esc = s => String(s).replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 async function jget(url) {
   const r = await fetch(url);
@@ -306,6 +317,69 @@ function appendRecords(batch) {
 
 // ---------------------------------------------------------------- tables
 
+// NFS server health + client sessions. All nfsd counters are cumulative,
+// so rates are derived from the two newest nfs records.
+function renderNfs() {
+  const cur = latest.nfs?.data;
+  const recs = recordsOf("nfs");
+  const prev = recs.length >= 2 ? recs[recs.length - 2].data : null;
+  const dt = prev ? latest.nfs.ts - recs[recs.length - 2].ts : 0;
+  const rate = get => {
+    if (!prev || dt <= 0) return null;
+    const a = get(cur), b = get(prev);
+    return a >= b ? (a - b) / dt : null;
+  };
+  const sumPools = (d, k) => (d.pools || []).reduce((a, p) => a + p[k], 0);
+
+  const box = (k, v, cls) =>
+    `<div class="mini ${cls || ""}"><span class="k">${k}</span><span class="v">${v}</span></div>`;
+
+  const clients = cur?.clients || [];
+
+  if (!cur || !cur.present) {
+    $("nfs-stats").innerHTML = box("状态", "未启用", "crit");
+    $("nfs-now").textContent = "";
+  } else {
+    const rcTotal = cur.rc.hits + cur.rc.misses + cur.rc.nocache;
+    const hit = rcTotal ? 100 * cur.rc.hits / rcTotal : null;
+    const reqs = rate(d => d.rpc.calls);
+    const rd = rate(d => d.io.read);
+    const wr = rate(d => d.io.write);
+    const qps = rate(d => sumPools(d, "enqueued"));
+    const errs = cur.rpc.badcalls;
+
+    $("nfs-stats").innerHTML = [
+      box("线程", cur.threads),
+      box("请求", reqs == null ? "–" : fmtNum(reqs) + "/s"),
+      box("读", rd == null ? "–" : fmtNum(rd) + "/s"),
+      box("写", wr == null ? "–" : fmtNum(wr) + "/s"),
+      box("队列压力", qps == null ? "–" : fmtNum(qps) + "/s", qps > 0 ? "warn" : ""),
+      box("缓存命中", hit == null ? "–" : fmtPct(hit)),
+      box("陈旧句柄", fmtCount(cur.fh.stale), cur.fh.stale > 0 ? "warn" : ""),
+      box("错误", fmtCount(errs), errs > 0 ? "warn" : ""),
+      box("客户端", clients.length),
+      box("调用 v4/v3", `${fmtCount(cur.v4)}/${fmtCount(cur.v3)}`),
+    ].join("");
+
+    $("nfs-now").textContent =
+      `${clients.length} 客户端 · ${reqs == null ? "–" : fmtNum(reqs) + " req/s"}`;
+  }
+
+  const cleanName = n => (n.replace(/^Linux NFSv\d+(\.\d+)?\s*/, "").trim() || n);
+  $("nfs-clients").querySelector("tbody").innerHTML = clients.map(c => {
+    const status = c.courtesy
+      ? `<span class="badge degraded">courtesy</span>`
+      : `<span class="badge online">在线</span>`;
+    return `<tr>
+      <td title="${esc(c.name)}">${esc(cleanName(c.name))}</td>
+      <td>${esc(c.addr)}</td>
+      <td>${c.minor}</td>
+      <td>${c.last_renew ? c.last_renew + "s 前" : "–"}</td>
+      <td>${status}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="5" style="color:var(--muted)">无 NFSv4 客户端</td></tr>`;
+}
+
 function renderTables() {
   const pools = latest.zfs?.data?.pools || [];
   const sensors = latest.temp?.data?.sensors || [];
@@ -365,6 +439,8 @@ function renderTables() {
   $("procs").querySelector("tbody").innerHTML = procs.map(p =>
     `<tr><td>${p.comm}</td><td>${p.pid}</td><td>${fmtPct(p.cpu)}</td><td>${fmtBytes(p.rss)}</td></tr>`
   ).join("") || `<tr><td colspan="4" style="color:var(--muted)">–</td></tr>`;
+
+  renderNfs();
 
   // header stats
   $("load").textContent = cpu ? cpu.load.map(x => x.toFixed(2)).join(" / ") : "–";

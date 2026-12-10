@@ -49,6 +49,7 @@ enum class SampleType : u16
     temp = 5,
     zfs = 6,
     proc = 7,
+    nfs = 8,
 };
 
 const char *type_name(SampleType t);
@@ -86,6 +87,60 @@ struct Proc
     u32 pid = 0;
     u64 rss = 0;
     float cpu_pct = 0;
+};
+
+// one NFS thread pool (/proc/fs/nfsd/pool_stats); all counters are
+// cumulative since boot, consumers derive rates from consecutive records
+struct NfsPool
+{
+    u32 pool = 0;
+    u64 arrived = 0;   // packets-arrived
+    u64 enqueued = 0;  // sockets-enqueued: no thread was free (pressure)
+    u64 woken = 0;     // threads-woken
+    u64 timedout = 0;  // threads-timedout
+};
+
+// one NFSv4 client (/proc/fs/nfsd/clients/<id>/info)
+struct NfsClient
+{
+    char addr[48];        // address, e.g. "10.0.0.1:1003"
+    char name[64];        // client name, e.g. "Linux NFSv4.1 host"
+    u32 minor = 0;        // v4 minor version
+    u64 last_renew = 0;   // seconds since last renew (courtesy client)
+    u32 courtesy = 0;     // status: courtesy
+};
+
+// server-side kernel nfsd statistics: /proc/net/rpc/nfsd (global,
+// cumulative) + pool_stats + the v4 client list. Deliberately has no
+// per-export byte counters — the kernel does not expose them.
+struct NfsRecord
+{
+    u32 present = 0;  // 1 when /proc/net/rpc/nfsd was readable (nfsd loaded)
+
+    // "th" line
+    u32 threads = 0;
+    u64 full_cnt = 0;
+    u32 th_hist[10]{};  // milli-percent of time 0..9 threads were busy
+
+    // "rc" line — reply cache
+    u64 rc_hits = 0, rc_misses = 0, rc_nocache = 0;
+
+    // "fh" line — filehandle lookups
+    u64 fh_stale = 0, fh_lookups = 0, fh_anon = 0;
+    u64 fh_dir_nocache = 0, fh_file_nocache = 0;
+
+    // "io" line — read/write operation counts (not bytes)
+    u64 io_read = 0, io_write = 0;
+
+    // "rpc" line — call/error counters
+    u64 rpc_calls = 0, rpc_badcalls = 0, rpc_badfmt = 0;
+    u64 rpc_badauth = 0, rpc_badclnt = 0;
+
+    // summed from "proc3" / "proc4ops" lines
+    u64 v3_calls = 0, v4_calls = 0;
+
+    std::vector<NfsPool> pools;
+    std::vector<NfsClient> clients;
 };
 
 struct CpuRecord
@@ -129,7 +184,7 @@ struct ProcRecord
 
 using RecordData =
     std::variant<CpuRecord, RamRecord, NetRecord, DiskRecord, TempRecord,
-                 ZfsRecord, ProcRecord>;
+                 ZfsRecord, ProcRecord, NfsRecord>;
 
 struct TypedSample
 {

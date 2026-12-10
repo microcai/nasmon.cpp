@@ -283,13 +283,13 @@ std::vector<TypedSample> store::latest()
 {
     std::lock_guard lk(mu_);
 
-    bool seen[8] = {};
+    bool seen[9] = {};
     std::vector<TypedSample> out;
-    out.reserve(7);
-    for (auto it = ring_.rbegin(); it != ring_.rend() && out.size() < 7; ++it)
+    out.reserve(8);
+    for (auto it = ring_.rbegin(); it != ring_.rend() && out.size() < 8; ++it)
     {
         const auto t = static_cast<std::size_t>(it->type);
-        if (t < 8 && !seen[t])
+        if (t < 9 && !seen[t])
         {
             seen[t] = true;
             out.push_back(*it);
