@@ -484,13 +484,20 @@ async function init() {
   interval = meta.interval || 5;
   $("interval").textContent = interval;
 
-  $("range-nav").querySelectorAll("button").forEach(b =>
+  // restore previously selected time range (chart resolution)
+  const savedRange = +localStorage.getItem("nasmon.range");
+  if (rangeSecs.includes(savedRange)) range = savedRange;
+
+  $("range-nav").querySelectorAll("button").forEach(b => {
+    b.classList.toggle("active", +b.dataset.sec === range);
     b.addEventListener("click", () => {
       $("range-nav").querySelectorAll("button").forEach(x => x.classList.remove("active"));
       b.classList.add("active");
       range = +b.dataset.sec;
+      localStorage.setItem("nasmon.range", range);
       loadHistory();
-    }));
+    });
+  });
 
   setInterval(() => $("clock").textContent = hhmmss(Date.now() / 1000), 500);
   window.addEventListener("resize", redrawAll);
