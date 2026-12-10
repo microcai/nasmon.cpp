@@ -4,7 +4,7 @@ After=network.target zfs.target
 
 [Service]
 Type=simple
-ExecStart=/opt/nasmon/bin/nasmon --port 8787 --web-dir /root/nasmon-cpp/www --data-dir /var/cache/nasmon --interval 5 --keep-days 30
+ExecStart=/usr/bin/nasmon --unix-socket /run/nasmon.sock --web-dir /usr/share/webapps/nasmon --data-dir /var/cache/nasmon --interval 5 --keep-days 30
 Restart=on-failure
 RestartSec=3
 # runs as root: zpool/smartctl need block-device access; the binary never

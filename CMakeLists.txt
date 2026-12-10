@@ -4,6 +4,8 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+include(GNUInstallDirs)
+
 # ---------------------------------------------------------------------------
 # Vendored Boost (third_party/boost_1_92_0), built from source.
 #
@@ -38,3 +40,13 @@ add_executable(nasmon
     src/feed.cpp
     src/ws.cpp)
 target_link_libraries(nasmon PRIVATE Boost::cobalt Boost::asio ${LIBURING})
+
+# ---------------------------------------------------------------------------
+# Install layout (relative to CMAKE_INSTALL_PREFIX, usually /usr):
+#   <prefix>/bin/nasmon                        executable
+#   <prefix>/share/webapps/nasmon/             dashboard (www/)
+#   <prefix>/lib/systemd/system/nasmon.service systemd unit
+# ---------------------------------------------------------------------------
+install(TARGETS nasmon RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY www/ DESTINATION ${CMAKE_INSTALL_DATADIR}/webapps/nasmon)
+install(FILES nasmon.service DESTINATION lib/systemd/system)
