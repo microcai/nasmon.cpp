@@ -1,4 +1,4 @@
-// nasmon — sample.cpp : typed record codec (v2) + JSON rendering
+// nasmon — sample.cpp : v3 single-entity record codec + JSON rendering
 #include "sample.hpp"
 
 #include <format>
@@ -38,6 +38,22 @@ void put_chars(std::string &out, const char (&src)[N])
     out.append(src, N);
 }
 
+// entity name into its fixed 32-byte field; the string may be shorter
+void put_entity(std::string &out, std::string_view entity)
+{
+    char name[entity_field_size] = {};
+    copy_field(name, entity);
+    out.append(name, entity_field_size);
+}
+
+std::string read_entity(std::string_view &in)
+{
+    char name[entity_field_size];
+    if (!get_bytes(in, name, entity_field_size))
+        return {};
+    return std::string(name, strnlen(name, entity_field_size));
+}
+
 std::size_t align16(std::size_t n)
 {
     return (n + record_alignment - 1) & ~(record_alignment - 1);
@@ -57,11 +73,25 @@ const char *type_name(SampleType t)
     case SampleType::cpu: return "cpu";
     case SampleType::ram: return "ram";
     case SampleType::net: return "net";
-    case SampleType::disk: return "disk";
+    case SampleType::io: return "io";
     case SampleType::temp: return "temp";
     case SampleType::zfs: return "zfs";
     case SampleType::proc: return "proc";
     case SampleType::nfs: return "nfs";
+    case SampleType::smart_temp: return "smart_temp";
+    case SampleType::smart_health: return "smart_health";
+    }
+    return "unknown";
+}
+
+const char *source_name(Source s)
+{
+    switch (s)
+    {
+    case Source::procfs: return "procfs";
+    case Source::hwmon: return "hwmon";
+    case Source::smart: return "smart";
+    case Source::zpool: return "zpool";
     }
     return "unknown";
 }
@@ -69,11 +99,41 @@ const char *type_name(SampleType t)
 std::optional<SampleType> type_from_name(std::string_view name)
 {
     for (const auto t : {SampleType::cpu, SampleType::ram, SampleType::net,
-                         SampleType::disk, SampleType::temp, SampleType::zfs,
-                         SampleType::proc, SampleType::nfs})
+                         SampleType::io, SampleType::temp, SampleType::zfs,
+                         SampleType::proc, SampleType::nfs,
+                         SampleType::smart_temp, SampleType::smart_health})
         if (name == type_name(t))
             return t;
     return std::nullopt;
+}
+
+bool has_entity(SampleType t)
+{
+    switch (t)
+    {
+    case SampleType::net:
+    case SampleType::io:
+    case SampleType::temp:
+    case SampleType::zfs:
+    case SampleType::smart_temp:
+    case SampleType::smart_health:
+        return true;
+    default:
+        return false;
+    }
+}
+
+std::string TypedSample::series_key() const
+{
+    std::string k = type_name(type);
+    if (!entity.empty())
+    {
+        k += ':';
+        k += entity;
+        k += ':';
+        k += source_name(source);
+    }
+    return k;
 }
 
 // ---------------------------------------------------------------------------
@@ -83,13 +143,15 @@ std::optional<SampleType> type_from_name(std::string_view name)
 std::string encode_record(const TypedSample &s)
 {
     std::string data;
+    if (has_entity(s.type))
+        put_entity(data, s.entity);
+
     switch (s.type)
     {
     case SampleType::cpu:
     {
         const auto &d = std::get<CpuRecord>(s.data);
-        for (const auto v : d.cpu)
-            put(data, v);
+        put(data, d.busy_pct);
         put(data, d.load1);
         put(data, d.load5);
         put(data, d.load15);
@@ -112,60 +174,32 @@ std::string encode_record(const TypedSample &s)
     case SampleType::net:
     {
         const auto &d = std::get<NetRecord>(s.data);
-        const u16 n = clamp_count(d.devices.size());
-        put(data, n);
-        for (u16 i = 0; i < n; ++i)
-        {
-            const auto &e = d.devices[i];
-            put_chars(data, e.name);
-            put(data, e.rx);
-            put(data, e.tx);
-        }
+        put(data, d.d.rx_delta);
+        put(data, d.d.tx_delta);
         break;
     }
-    case SampleType::disk:
+    case SampleType::io:
     {
-        const auto &d = std::get<DiskRecord>(s.data);
-        const u16 n = clamp_count(d.devices.size());
-        put(data, n);
-        for (u16 i = 0; i < n; ++i)
-        {
-            const auto &e = d.devices[i];
-            put_chars(data, e.name);
-            put(data, e.rd_sec);
-            put(data, e.wr_sec);
-            put(data, e.io_ticks_ms);
-        }
+        const auto &d = std::get<IoRecord>(s.data);
+        put(data, d.d.rd_delta);
+        put(data, d.d.wr_delta);
+        put(data, d.d.io_ticks_ms_delta);
         break;
     }
     case SampleType::temp:
     {
         const auto &d = std::get<TempRecord>(s.data);
-        const u16 n = clamp_count(d.sensors.size());
-        put(data, n);
-        for (u16 i = 0; i < n; ++i)
-        {
-            const auto &e = d.sensors[i];
-            put_chars(data, e.label);
-            put(data, e.mcelsius);
-        }
+        put(data, d.t.mcelsius);
         break;
     }
     case SampleType::zfs:
     {
         const auto &d = std::get<ZfsRecord>(s.data);
-        const u16 n = clamp_count(d.pools.size());
-        put(data, n);
-        for (u16 i = 0; i < n; ++i)
-        {
-            const auto &e = d.pools[i];
-            put_chars(data, e.name);
-            put(data, e.size);
-            put(data, e.alloc);
-            put(data, e.frag_pct);
-            put(data, e.cap_pct);
-            put_chars(data, e.health);
-        }
+        put(data, d.p.size);
+        put(data, d.p.alloc);
+        put(data, d.p.frag_pct);
+        put(data, d.p.cap_pct);
+        put_chars(data, d.p.health);
         break;
     }
     case SampleType::proc:
@@ -234,6 +268,26 @@ std::string encode_record(const TypedSample &s)
         }
         break;
     }
+    case SampleType::smart_temp:
+    {
+        const auto &d = std::get<SmartTempRecord>(s.data);
+        put(data, d.t.mcelsius);
+        break;
+    }
+    case SampleType::smart_health:
+    {
+        const auto &d = std::get<SmartHealth>(s.data);
+        put(data, d.status);
+        put(data, d.power_on_hours);
+        put(data, d.reallocated);
+        put(data, d.pending);
+        put(data, d.uncorrectable);
+        put(data, d.media_errors);
+        put(data, d.start_stop);
+        put(data, d.wear_pct);
+        put(data, d.spare_pct);
+        break;
+    }
     }
 
     std::string out;
@@ -241,7 +295,8 @@ std::string encode_record(const TypedSample &s)
     put(out, record_magic);
     put(out, u32{0});  // length placeholder
     put(out, static_cast<u16>(s.type));
-    put(out, u16{0});
+    put(out, static_cast<u8>(s.source));
+    put(out, u8{0});   // reserved
     put(out, s.ts);
     out += data;
     out.resize(align16(out.size()), '\0');
@@ -264,10 +319,11 @@ bool decode_record(std::string_view buf, std::size_t &pos,
 
     std::string_view head = buf.substr(pos);
     u32 magic = 0, len = 0;
-    u16 type = 0, reserved = 0;
+    u16 type = 0;
+    u8 source = 0, reserved = 0;
     u64 ts = 0;
     if (!get(head, magic) || !get(head, len) || !get(head, type) ||
-        !get(head, reserved) || !get(head, ts))
+        !get(head, source) || !get(head, reserved) || !get(head, ts))
         return false;
     if (magic != record_magic || len < record_header_size ||
         len % record_alignment != 0 || pos + len > buf.size())
@@ -278,7 +334,14 @@ bool decode_record(std::string_view buf, std::size_t &pos,
 
     TypedSample s;
     s.type = static_cast<SampleType>(type);
+    s.source = static_cast<Source>(source);
     s.ts = ts;
+    if (has_entity(s.type))
+    {
+        s.entity = read_entity(data);
+        if (s.entity.empty())
+            return false;
+    }
     bool known = true;
 
     switch (s.type)
@@ -286,12 +349,10 @@ bool decode_record(std::string_view buf, std::size_t &pos,
     case SampleType::cpu:
     {
         CpuRecord d;
-        for (auto &c : d.cpu)
-            if (!get(data, c))
-                return false;
-        if (!get(data, d.load1) || !get(data, d.load5) ||
-            !get(data, d.load15) || !get(data, d.procs_running) ||
-            !get(data, d.procs_blocked) || !get(data, d.uptime))
+        if (!get(data, d.busy_pct) || !get(data, d.load1) ||
+            !get(data, d.load5) || !get(data, d.load15) ||
+            !get(data, d.procs_running) || !get(data, d.procs_blocked) ||
+            !get(data, d.uptime))
             return false;
         s.data = std::move(d);
         break;
@@ -308,73 +369,37 @@ bool decode_record(std::string_view buf, std::size_t &pos,
     }
     case SampleType::net:
     {
-        u16 n = 0;
-        if (!get(data, n) || n > data.size() / 32)
-            return false;
         NetRecord d;
-        d.devices.resize(n);
-        for (auto &e : d.devices)
-        {
-            if (!get_bytes(data, e.name, sizeof(e.name)) ||
-                !get(data, e.rx) || !get(data, e.tx))
-                return false;
-            e.name[sizeof(e.name) - 1] = '\0';
-        }
+        if (!get(data, d.d.rx_delta) || !get(data, d.d.tx_delta))
+            return false;
         s.data = std::move(d);
         break;
     }
-    case SampleType::disk:
+    case SampleType::io:
     {
-        u16 n = 0;
-        if (!get(data, n) || n > data.size() / 40)
+        IoRecord d;
+        if (!get(data, d.d.rd_delta) || !get(data, d.d.wr_delta) ||
+            !get(data, d.d.io_ticks_ms_delta))
             return false;
-        DiskRecord d;
-        d.devices.resize(n);
-        for (auto &e : d.devices)
-        {
-            if (!get_bytes(data, e.name, sizeof(e.name)) ||
-                !get(data, e.rd_sec) || !get(data, e.wr_sec) ||
-                !get(data, e.io_ticks_ms))
-                return false;
-            e.name[sizeof(e.name) - 1] = '\0';
-        }
         s.data = std::move(d);
         break;
     }
     case SampleType::temp:
     {
-        u16 n = 0;
-        if (!get(data, n) || n > data.size() / 44)
-            return false;
         TempRecord d;
-        d.sensors.resize(n);
-        for (auto &e : d.sensors)
-        {
-            if (!get_bytes(data, e.label, sizeof(e.label)) ||
-                !get(data, e.mcelsius))
-                return false;
-            e.label[sizeof(e.label) - 1] = '\0';
-        }
+        if (!get(data, d.t.mcelsius))
+            return false;
         s.data = std::move(d);
         break;
     }
     case SampleType::zfs:
     {
-        u16 n = 0;
-        if (!get(data, n) || n > data.size() / 104)
-            return false;
         ZfsRecord d;
-        d.pools.resize(n);
-        for (auto &e : d.pools)
-        {
-            if (!get_bytes(data, e.name, sizeof(e.name)) ||
-                !get(data, e.size) || !get(data, e.alloc) ||
-                !get(data, e.frag_pct) || !get(data, e.cap_pct) ||
-                !get_bytes(data, e.health, sizeof(e.health)))
-                return false;
-            e.name[sizeof(e.name) - 1] = '\0';
-            e.health[sizeof(e.health) - 1] = '\0';
-        }
+        if (!get(data, d.p.size) || !get(data, d.p.alloc) ||
+            !get(data, d.p.frag_pct) || !get(data, d.p.cap_pct) ||
+            !get_bytes(data, d.p.health, sizeof(d.p.health)))
+            return false;
+        d.p.health[sizeof(d.p.health) - 1] = '\0';
         s.data = std::move(d);
         break;
     }
@@ -445,6 +470,26 @@ bool decode_record(std::string_view buf, std::size_t &pos,
         s.data = std::move(d);
         break;
     }
+    case SampleType::smart_temp:
+    {
+        SmartTempRecord d;
+        if (!get(data, d.t.mcelsius))
+            return false;
+        s.data = std::move(d);
+        break;
+    }
+    case SampleType::smart_health:
+    {
+        SmartHealth d;
+        if (!get(data, d.status) || !get(data, d.power_on_hours) ||
+            !get(data, d.reallocated) || !get(data, d.pending) ||
+            !get(data, d.uncorrectable) || !get(data, d.media_errors) ||
+            !get(data, d.start_stop) || !get(data, d.wear_pct) ||
+            !get(data, d.spare_pct))
+            return false;
+        s.data = std::move(d);
+        break;
+    }
     default:
         known = false;  // forward compatibility: skip by length
         break;
@@ -480,12 +525,33 @@ void json_escape(std::string &out, std::string_view s)
     }
 }
 
+namespace {
+
+const char *health_status_text(u8 status)
+{
+    switch (status)
+    {
+    case 1: return "PASSED";
+    case 2: return "FAILED";
+    default: return "unknown";
+    }
+}
+
+}  // namespace
+
 void sample_to_json(std::string &out, const TypedSample &s)
 {
     out += "{\"type\":\"";
     out += type_name(s.type);
-    out += "\",\"ts\":";
-    out += std::to_string(s.ts);
+    out += "\"";
+    if (!s.entity.empty())
+    {
+        out += ",\"entity\":\"";
+        json_escape(out, s.entity);
+        out += '"';
+    }
+    out += std::format(",\"source\":\"{}\"", source_name(s.source));
+    out += std::format(",\"ts\":{}", s.ts);
     out += ",\"data\":{";
 
     switch (s.type)
@@ -493,15 +559,8 @@ void sample_to_json(std::string &out, const TypedSample &s)
     case SampleType::cpu:
     {
         const auto &d = std::get<CpuRecord>(s.data);
-        out += "\"cpu\":[";
-        for (int i = 0; i < 8; ++i)
-        {
-            if (i)
-                out += ',';
-            out += std::to_string(d.cpu[i]);
-        }
-        out += std::format("],\"load\":[{:.2f},{:.2f},{:.2f}]",
-                           d.load1, d.load5, d.load15);
+        out += std::format("\"busy\":{:.1f},\"load\":[{:.2f},{:.2f},{:.2f}]",
+                           d.busy_pct, d.load1, d.load5, d.load15);
         out += ",\"procs_running\":";
         out += std::to_string(d.procs_running);
         out += ",\"procs_blocked\":";
@@ -530,86 +589,44 @@ void sample_to_json(std::string &out, const TypedSample &s)
     case SampleType::net:
     {
         const auto &d = std::get<NetRecord>(s.data);
-        out += "\"devices\":[";
-        for (std::size_t i = 0; i < d.devices.size(); ++i)
-        {
-            const auto &e = d.devices[i];
-            if (i)
-                out += ',';
-            out += "{\"name\":\"";
-            json_escape(out, field(e.name));
-            out += "\",\"rx\":";
-            out += std::to_string(e.rx);
-            out += ",\"tx\":";
-            out += std::to_string(e.tx);
-            out += '}';
-        }
-        out += ']';
+        out += "\"rx\":";
+        out += std::to_string(d.d.rx_delta);
+        out += ",\"tx\":";
+        out += std::to_string(d.d.tx_delta);
         break;
     }
-    case SampleType::disk:
+    case SampleType::io:
     {
-        const auto &d = std::get<DiskRecord>(s.data);
-        out += "\"devices\":[";
-        for (std::size_t i = 0; i < d.devices.size(); ++i)
-        {
-            const auto &e = d.devices[i];
-            if (i)
-                out += ',';
-            out += "{\"name\":\"";
-            json_escape(out, field(e.name));
-            out += "\",\"rd\":";
-            out += std::to_string(e.rd_sec);
-            out += ",\"wr\":";
-            out += std::to_string(e.wr_sec);
-            out += ",\"io_ticks\":";
-            out += std::to_string(e.io_ticks_ms);
-            out += '}';
-        }
-        out += ']';
+        const auto &d = std::get<IoRecord>(s.data);
+        out += "\"rd\":";
+        out += std::to_string(d.d.rd_delta);
+        out += ",\"wr\":";
+        out += std::to_string(d.d.wr_delta);
+        out += ",\"io_ticks\":";
+        out += std::to_string(d.d.io_ticks_ms_delta);
         break;
     }
     case SampleType::temp:
     {
         const auto &d = std::get<TempRecord>(s.data);
-        out += "\"sensors\":[";
-        for (std::size_t i = 0; i < d.sensors.size(); ++i)
-        {
-            const auto &e = d.sensors[i];
-            if (i)
-                out += ',';
-            out += "{\"label\":\"";
-            json_escape(out, field(e.label));
-            out += std::format("\",\"c\":{:.1f}}}", e.mcelsius / 1000.0);
-        }
-        out += ']';
+        out += std::format("\"c\":{:.1f}", d.t.mcelsius / 1000.0);
         break;
     }
     case SampleType::zfs:
     {
         const auto &d = std::get<ZfsRecord>(s.data);
-        out += "\"pools\":[";
-        for (std::size_t i = 0; i < d.pools.size(); ++i)
-        {
-            const auto &e = d.pools[i];
-            if (i)
-                out += ',';
-            out += "{\"name\":\"";
-            json_escape(out, field(e.name));
-            out += "\",\"size\":";
-            out += std::to_string(e.size);
-            out += ",\"alloc\":";
-            out += std::to_string(e.alloc);
-            out += ",\"frag\":";
-            out += std::to_string(e.frag_pct);
-            out += ",\"cap\":";
-            out += std::to_string(e.cap_pct);
-            out += ",\"health\":\"";
-            json_escape(out, field(e.health));
-            out += "\"}";
-        }
-        out += ']';
-        break;
+        out += "\"size\":";
+        out += std::to_string(d.p.size);
+        out += ",\"alloc\":";
+        out += std::to_string(d.p.alloc);
+        out += ",\"frag\":";
+        out += std::to_string(d.p.frag_pct);
+        out += ",\"cap\":";
+        out += std::to_string(d.p.cap_pct);
+        out += ",\"health\":\"";
+        json_escape(out, field(d.p.health));
+        out += "\"";
+        break;  // the footer below closes the data object
     }
     case SampleType::proc:
     {
@@ -701,6 +718,24 @@ void sample_to_json(std::string &out, const TypedSample &s)
         }
         out += ']';
         break;
+    }
+    case SampleType::smart_temp:
+    {
+        const auto &d = std::get<SmartTempRecord>(s.data);
+        out += std::format("\"c\":{:.1f}", d.t.mcelsius / 1000.0);
+        break;
+    }
+    case SampleType::smart_health:
+    {
+        const auto &d = std::get<SmartHealth>(s.data);
+        out += std::format(
+            "\"status\":\"{}\",\"power_on_hours\":{},\"reallocated\":{},"
+            "\"pending\":{},\"uncorrectable\":{},\"media_errors\":{},"
+            "\"start_stop\":{},\"wear_pct\":{},\"spare_pct\":{}",
+            health_status_text(d.status), d.power_on_hours, d.reallocated,
+            d.pending, d.uncorrectable, d.media_errors, d.start_stop,
+            d.wear_pct, d.spare_pct);
+        break;  // the footer below closes the data object
     }
     }
 

@@ -144,6 +144,10 @@ td:last-child, th:last-child { padding-right: 0; }
 .badge.faulted, .badge.removed, .badge.unavail {
   color: var(--red); background: rgba(248,81,73,.12); }
 
+/* disk-health rows flag degraded SMART attributes */
+tr.warn td:not(:last-child) { color: var(--orange); }
+tr.crit td:not(:last-child) { color: var(--red); }
+
 .temp-group { margin-bottom: 10px; }
 .temp-group:last-child { margin-bottom: 0; }
 .temp-group h3 {

@@ -1,4 +1,4 @@
-// nasmon — store.cpp : per-day typed-record files + in-memory ring
+// nasmon — store.cpp : per-day per-entity record files + in-memory ring
 #include "store.hpp"
 
 #include <algorithm>
@@ -221,6 +221,21 @@ void store::submit(std::vector<TypedSample> batch)
         std::lock_guard lk(mu_);
         for (auto &rec : batch)
         {
+            const std::string key = rec.series_key();
+            if (series_.find(key) == series_.end())
+            {
+                SeriesInfo info;
+                info.kind = rec.type;
+                info.entity = rec.entity;
+                info.source = rec.source;
+                info.display = rec.display.empty() ? rec.entity : rec.display;
+                info.key = key;
+                series_.emplace(key, std::move(info));
+            }
+            else if (!rec.display.empty())
+            {
+                series_[key].display = rec.display;
+            }
             ring_.push_back(rec);
             write_q_.push_back(std::move(rec));
         }
@@ -279,26 +294,70 @@ cobalt::task<void> store::run_writer()
     }
 }
 
+bool store::is_dup_dropped(const TypedSample &s,
+                           const std::unordered_set<std::string> &hwmon)
+{
+    return s.type == SampleType::smart_temp && hwmon.contains(s.entity);
+}
+
+std::unordered_set<std::string> store::hwmon_temp_entities() const
+{
+    std::unordered_set<std::string> out;
+    for (const auto &rec : ring_)
+        if (rec.type == SampleType::temp && rec.source == Source::hwmon)
+            out.insert(rec.entity);
+    return out;
+}
+
 std::vector<TypedSample> store::latest()
 {
     std::lock_guard lk(mu_);
+    const auto hwmon = hwmon_temp_entities();
 
-    bool seen[9] = {};
-    std::vector<TypedSample> out;
-    out.reserve(8);
-    for (auto it = ring_.rbegin(); it != ring_.rend() && out.size() < 8; ++it)
+    std::unordered_map<std::string, TypedSample> newest;
+    for (auto it = ring_.rbegin(); it != ring_.rend(); ++it)
     {
-        const auto t = static_cast<std::size_t>(it->type);
-        if (t < 9 && !seen[t])
-        {
-            seen[t] = true;
-            out.push_back(*it);
-        }
+        if (is_dup_dropped(*it, hwmon))
+            continue;
+        const std::string key = it->series_key();
+        if (!newest.contains(key))
+            newest.emplace(key, *it);
     }
+
+    std::vector<TypedSample> out;
+    out.reserve(newest.size());
+    for (auto &[key, rec] : newest)
+        out.push_back(std::move(rec));
 
     std::sort(out.begin(), out.end(), [](const TypedSample &a,
                                          const TypedSample &b) {
-        return a.ts < b.ts;
+        if (a.ts != b.ts)
+            return a.ts < b.ts;
+        return a.series_key() < b.series_key();
+    });
+    return out;
+}
+
+std::vector<SeriesInfo> store::series_list()
+{
+    std::lock_guard lk(mu_);
+    const auto hwmon = hwmon_temp_entities();
+
+    std::vector<SeriesInfo> out;
+    out.reserve(series_.size());
+    for (const auto &[key, info] : series_)
+    {
+        TypedSample probe;
+        probe.type = info.kind;
+        probe.entity = info.entity;
+        probe.source = info.source;
+        if (is_dup_dropped(probe, hwmon))
+            continue;
+        out.push_back(info);
+    }
+    std::sort(out.begin(), out.end(), [](const SeriesInfo &a,
+                                         const SeriesInfo &b) {
+        return a.key < b.key;
     });
     return out;
 }
@@ -336,6 +395,17 @@ void store::load_history()
     std::lock_guard lk(mu_);
     for (auto &rec : loaded)
     {
+        const std::string key = rec.series_key();
+        if (series_.find(key) == series_.end())
+        {
+            SeriesInfo info;
+            info.kind = rec.type;
+            info.entity = rec.entity;
+            info.source = rec.source;
+            info.display = rec.display.empty() ? rec.entity : rec.display;
+            info.key = key;
+            series_.emplace(key, std::move(info));
+        }
         ring_.push_back(std::move(rec));
         while (ring_.size() > max_ring_)
             ring_.pop_front();
@@ -390,9 +460,11 @@ cobalt::task<std::vector<TypedSample>> store::query(u64 seconds,
     const u64 from = now > seconds ? now - seconds : 0;
 
     std::deque<TypedSample> mem;
+    std::unordered_set<std::string> hwmon;
     {
         std::lock_guard lk(mu_);
         mem = ring_;
+        hwmon = hwmon_temp_entities();
     }
 
     std::vector<TypedSample> out;
@@ -419,27 +491,35 @@ cobalt::task<std::vector<TypedSample>> store::query(u64 seconds,
         if (rec.ts >= from)
             out.push_back(std::move(rec));
 
-    // downsample per record type: keep every stride-th record and always
-    // the newest one of each type
+    // deduplicate the two temperature sources for the same disk
+    out.erase(std::remove_if(out.begin(), out.end(),
+                             [&](const TypedSample &s) {
+                                 return is_dup_dropped(s, hwmon);
+                             }),
+              out.end());
+
+    // downsample PER SERIES: keep every stride-th record of each series
+    // and always its newest one
     if (max_points > 0 && out.size() > max_points)
     {
-        std::unordered_map<u16, std::size_t> total;
+        std::unordered_map<std::string, std::size_t> total;
         for (const auto &rec : out)
-            ++total[static_cast<u16>(rec.type)];
+            ++total[rec.series_key()];
 
-        std::unordered_map<u16, std::size_t> stride, seen;
-        const std::size_t per_type =
-            std::max<std::size_t>(1, max_points / std::max<std::size_t>(1, total.size()));
-        for (const auto &[type, n] : total)
-            stride[type] = std::max<std::size_t>(1, (n + per_type - 1) / per_type);
+        const std::size_t per_series = std::max<std::size_t>(
+            1, max_points / std::max<std::size_t>(1, total.size()));
+
+        std::unordered_map<std::string, std::size_t> stride, seen;
+        for (const auto &[key, n] : total)
+            stride[key] = std::max<std::size_t>(1, (n + per_series - 1) / per_series);
 
         std::vector<TypedSample> thinned;
         thinned.reserve(out.size() / 4 + 16);
         for (auto &rec : out)
         {
-            const u16 type = static_cast<u16>(rec.type);
-            const std::size_t i = seen[type]++;
-            if (i % stride[type] == 0 || i + 1 == total[type])
+            const std::string key = rec.series_key();
+            const std::size_t i = seen[key]++;
+            if (i % stride[key] == 0 || i + 1 == total[key])
                 thinned.push_back(std::move(rec));
         }
         out = std::move(thinned);
@@ -449,7 +529,7 @@ cobalt::task<std::vector<TypedSample>> store::query(u64 seconds,
               [](const TypedSample &a, const TypedSample &b) {
                   if (a.ts != b.ts)
                       return a.ts < b.ts;
-                  return static_cast<u16>(a.type) < static_cast<u16>(b.type);
+                  return a.series_key() < b.series_key();
               });
     co_return out;
 }

@@ -1,18 +1,29 @@
 // nasmon — sample.hpp
 //
-// v2 on-disk / wire model: instead of one monolithic sample per tick, the
-// collector emits typed records (cpu/ram/net/disk/temp/zfs/proc), each
-// with its own sampling interval.
+// v3 on-disk / wire model: one record = one sample of one series.
+// A series is identified by (type, entity, source), e.g.
+//   temp:sda:hwmon   temp:sda:smart   io:sda:procfs
+//   net:eno1:procfs  zfs:tank:zpool   smart_temp:sda:smart
+//   smart_health:sda:smart             (system kinds have no entity:
+//                                       cpu, ram, proc, nfs)
+//
+// Collectors split what they observe into per-entity records; within one
+// record the fields of that entity+kind stay bundled (io carries rd/wr/
+// io_ticks deltas together, zfs carries size/alloc/frag/cap/health).
+// Cumulative-counter kinds store the DELTA since the previous record in
+// both memory and files; the raw counters stay in the collector so a rate
+// can be computed as delta / Δts at display time. The very first pass
+// after a start only establishes the baseline and emits nothing.
 //
 // File layout:
 //   16-byte header:  u32 magic ('NMON') | u32 version | u64 reserved(0)
 //   records:         u32 magic ('NREC') | u32 length | u16 type
-//                    | u16 reserved(0) | u64 ts | data | padding
+//                    | u8 source | u8 reserved | u64 ts | payload | padding
 //
-// `length` is the total record size (header + data + padding) and is
-// always a multiple of 16, so every record starts 16-byte aligned.
-// Unknown types are skipped by their length, making the format
-// extensible without breaking readers.
+// Entity-kind payloads start with a fixed 32-byte entity name field.
+// `length` is the total record size and always a multiple of 16, so every
+// record starts 16-byte aligned. Unknown types are skipped by their
+// length, making the format extensible without breaking readers.
 
 #pragma once
 
@@ -32,53 +43,89 @@ using u16 = std::uint16_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using i32 = std::int32_t;
+using i64 = std::int64_t;
 
-constexpr u32 format_version = 2;
+constexpr u32 format_version = 3;
 constexpr u32 file_magic = 0x4E4F4D4E;    // "NMON"
 constexpr u32 record_magic = 0x4E524543;  // "NREC"
 constexpr std::size_t file_header_size = 16;
 constexpr std::size_t record_header_size = 20;
 constexpr std::size_t record_alignment = 16;
+constexpr std::size_t entity_field_size = 32;
 
 enum class SampleType : u16
 {
     cpu = 1,
     ram = 2,
     net = 3,
-    disk = 4,
+    io = 4,
     temp = 5,
     zfs = 6,
     proc = 7,
     nfs = 8,
+    smart_temp = 9,
+    smart_health = 10,
+};
+
+// where a record came from; `temp` and `smart_temp` for the same entity
+// are deduplicated at query time with hwmon winning over smart
+enum class Source : u8
+{
+    procfs = 0,
+    hwmon = 1,
+    smart = 2,
+    zpool = 3,
 };
 
 const char *type_name(SampleType t);
+const char *source_name(Source s);
 std::optional<SampleType> type_from_name(std::string_view name);
+
+// ---------------------------------------------------------------------------
+// per-kind payloads (single entity; entity name lives in TypedSample)
+// ---------------------------------------------------------------------------
 
 struct NetDev
 {
-    char name[16];
-    u64 rx = 0, tx = 0;
+    u64 rx_delta = 0, tx_delta = 0;  // bytes since the previous record
 };
 
-struct DiskDev
+struct IoDev
 {
-    char name[16];
-    u64 rd_sec = 0, wr_sec = 0, io_ticks_ms = 0;
+    u64 rd_delta = 0, wr_delta = 0;  // 512-byte sectors since previous
+    u64 io_ticks_ms_delta = 0;       // ms doing I/O since previous
+};
+
+struct Temp
+{
+    i32 mcelsius = 0;
 };
 
 struct Pool
 {
-    char name[64];
     u64 size = 0, alloc = 0;
     u32 frag_pct = 0, cap_pct = 0;
     char health[16];
 };
 
-struct Temp
+struct SmartTemp
 {
-    char label[40];
     i32 mcelsius = 0;
+};
+
+// one disk's health summary from one smartctl call; unavailable fields
+// stay -1 (u8 status: 0 = unknown, 1 = PASSED, 2 = FAILED)
+struct SmartHealth
+{
+    u8 status = 0;
+    i64 power_on_hours = -1;
+    i64 reallocated = -1;   // Reallocated_Sector_Ct raw
+    i64 pending = -1;       // Current_Pending_Sector raw
+    i64 uncorrectable = -1; // Offline_Uncorrectable / NVMe media_errors
+    i64 media_errors = -1;  // NVMe media_errors
+    i64 start_stop = -1;    // Start_Stop_Count raw
+    i32 wear_pct = -1;      // NVMe percentage_used
+    i32 spare_pct = -1;     // NVMe available_spare percent
 };
 
 struct Proc
@@ -89,63 +136,52 @@ struct Proc
     float cpu_pct = 0;
 };
 
-// one NFS thread pool (/proc/fs/nfsd/pool_stats); all counters are
-// cumulative since boot, consumers derive rates from consecutive records
 struct NfsPool
 {
     u32 pool = 0;
-    u64 arrived = 0;   // packets-arrived
-    u64 enqueued = 0;  // sockets-enqueued: no thread was free (pressure)
-    u64 woken = 0;     // threads-woken
-    u64 timedout = 0;  // threads-timedout
+    u64 arrived = 0;   // deltas since the previous record
+    u64 enqueued = 0;
+    u64 woken = 0;
+    u64 timedout = 0;
 };
 
-// one NFSv4 client (/proc/fs/nfsd/clients/<id>/info)
 struct NfsClient
 {
-    char addr[48];        // address, e.g. "10.0.0.1:1003"
-    char name[64];        // client name, e.g. "Linux NFSv4.1 host"
-    u32 minor = 0;        // v4 minor version
-    u64 last_renew = 0;   // seconds since last renew (courtesy client)
-    u32 courtesy = 0;     // status: courtesy
+    char addr[48];
+    char name[64];
+    u32 minor = 0;
+    u64 last_renew = 0;
+    u32 courtesy = 0;
 };
 
-// server-side kernel nfsd statistics: /proc/net/rpc/nfsd (global,
-// cumulative) + pool_stats + the v4 client list. Deliberately has no
-// per-export byte counters — the kernel does not expose them.
+// kernel nfsd statistics: counter fields hold DELTAS since the previous
+// record (collector keeps the raw cumulative values); threads/th_hist and
+// the client list are instantaneous
 struct NfsRecord
 {
-    u32 present = 0;  // 1 when /proc/net/rpc/nfsd was readable (nfsd loaded)
+    u32 present = 0;
 
-    // "th" line
     u32 threads = 0;
-    u64 full_cnt = 0;
-    u32 th_hist[10]{};  // milli-percent of time 0..9 threads were busy
+    u64 full_cnt = 0;      // delta
+    u32 th_hist[10]{};
 
-    // "rc" line — reply cache
     u64 rc_hits = 0, rc_misses = 0, rc_nocache = 0;
-
-    // "fh" line — filehandle lookups
     u64 fh_stale = 0, fh_lookups = 0, fh_anon = 0;
     u64 fh_dir_nocache = 0, fh_file_nocache = 0;
-
-    // "io" line — read/write operation counts (not bytes)
     u64 io_read = 0, io_write = 0;
-
-    // "rpc" line — call/error counters
     u64 rpc_calls = 0, rpc_badcalls = 0, rpc_badfmt = 0;
     u64 rpc_badauth = 0, rpc_badclnt = 0;
-
-    // summed from "proc3" / "proc4ops" lines
     u64 v3_calls = 0, v4_calls = 0;
 
     std::vector<NfsPool> pools;
     std::vector<NfsClient> clients;
 };
 
+// busy_pct is already computed by the collector from the jiffies delta;
+// the raw per-cpu jiffies are not stored
 struct CpuRecord
 {
-    u64 cpu[8]{};
+    float busy_pct = 0;
     float load1 = 0, load5 = 0, load15 = 0;
     u16 procs_running = 0, procs_blocked = 0;
     u64 uptime = 0;
@@ -159,22 +195,22 @@ struct RamRecord
 
 struct NetRecord
 {
-    std::vector<NetDev> devices;
+    NetDev d;
 };
 
-struct DiskRecord
+struct IoRecord
 {
-    std::vector<DiskDev> devices;
+    IoDev d;
 };
 
 struct TempRecord
 {
-    std::vector<Temp> sensors;
+    Temp t;
 };
 
 struct ZfsRecord
 {
-    std::vector<Pool> pools;
+    Pool p;
 };
 
 struct ProcRecord
@@ -182,16 +218,32 @@ struct ProcRecord
     std::vector<Proc> procs;
 };
 
+struct SmartTempRecord
+{
+    SmartTemp t;
+};
+
 using RecordData =
-    std::variant<CpuRecord, RamRecord, NetRecord, DiskRecord, TempRecord,
-                 ZfsRecord, ProcRecord, NfsRecord>;
+    std::variant<CpuRecord, RamRecord, NetRecord, IoRecord, TempRecord,
+                 ZfsRecord, ProcRecord, NfsRecord, SmartTempRecord,
+                 SmartHealth>;
 
 struct TypedSample
 {
     SampleType type = SampleType::cpu;
+    Source source = Source::procfs;
     u64 ts = 0;
+    std::string entity;  // empty for the system kinds (cpu/ram/proc/nfs)
+    std::string display;  // pretty name (bay slot etc.); registry only,
+                          // never written to disk
     RecordData data;
+
+    // stable series identity: "io:sda:procfs", "temp:sda:hwmon", "cpu"
+    std::string series_key() const;
 };
+
+// kinds that carry one record per entity
+bool has_entity(SampleType t);
 
 // copy a string into a fixed char field, always NUL-terminated, truncating
 template <std::size_t N>
@@ -208,8 +260,8 @@ std::string_view field(const char (&src)[N])
     return std::string_view{src, strnlen(src, N)};
 }
 
-// Encode one record: header + type data + zero padding to a 16-byte
-// multiple. `length` in the returned string is the aligned total.
+// Encode one record: header + payload (+ entity field) + zero padding to
+// a 16-byte multiple. `length` in the returned string is the aligned total.
 std::string encode_record(const TypedSample &s);
 
 // Decode the record starting at `pos`; advances `pos` past it.
@@ -218,7 +270,7 @@ std::string encode_record(const TypedSample &s);
 bool decode_record(std::string_view buf, std::size_t &pos,
                    std::optional<TypedSample> &out);
 
-// JSON: {"type":"cpu","ts":...,"data":{...}}
+// JSON: {"type":"io","entity":"sda","source":"procfs","ts":...,"data":{...}}
 void json_escape(std::string &out, std::string_view s);
 void sample_to_json(std::string &out, const TypedSample &s);
 

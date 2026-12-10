@@ -64,10 +64,10 @@ void print_usage(std::ostream &os)
         "  --unix-socket also listen on this unix domain socket path\n"
         "  --interval    cpu/ram/net/disk sampling period in seconds (1..3600)\n"
         "  --proc-every  process top-N period in seconds\n"
-        "  --temp-every  temperature record period in seconds\n"
+        "  --temp-every  hwmon temperature record period in seconds\n"
         "  --zfs-every   `zpool list` period in seconds\n"
         "  --nfs-every   nfsd stats + client list period in seconds\n"
-        "  --smart-every smartctl fallback cache TTL in seconds\n"
+        "  --smart-every smartctl period in seconds (per-disk temp + health)\n"
         "  --keep-days   delete data files older than this many days (0 = keep)\n");
 }
 
@@ -229,10 +229,11 @@ try
     nasmon::nasmon_config &c = *cfg;
 
     // keep roughly the last 12h of records in memory; each interval emits
-    // up to 8 typed records, so scale the ring by the type count
+    // one record per entity (cpu, ram, every NIC, every disk), so scale
+    // the ring generously by the expected entity count
     const std::size_t ring_capacity =
         std::max<std::size_t>(8192,
-            static_cast<std::size_t>(43200 / std::max(c.cc.interval_sec, 1)) * 8);
+            static_cast<std::size_t>(43200 / std::max(c.cc.interval_sec, 1)) * 32);
 
     const auto ex = co_await nasmon::cobalt::this_coro::executor;
     auto st = std::make_shared<nasmon::store>(ex, c.data_dir, c.keep_days,
@@ -250,19 +251,19 @@ try
         co_return batch;
     };
     auto temp_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
-        std::vector<nasmon::TypedSample> batch;
-        batch.push_back(co_await col.collect_temp());
-        co_return batch;
+        co_return col.collect_temp();
     };
     auto zfs_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
-        std::vector<nasmon::TypedSample> batch;
-        batch.push_back(co_await col.collect_zfs());
-        co_return batch;
+        co_return co_await col.collect_zfs();
     };
     auto nfs_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
         std::vector<nasmon::TypedSample> batch;
-        batch.push_back(col.collect_nfs());
+        if (auto rec = col.collect_nfs())
+            batch.push_back(std::move(*rec));
         co_return batch;
+    };
+    auto smart_fetch = [&col]() -> nasmon::cobalt::task<std::vector<nasmon::TypedSample>> {
+        co_return co_await col.collect_smart();
     };
 
     // Everything stays owned by co_main: on SIGTERM/SIGINT cobalt cancels
@@ -274,6 +275,7 @@ try
         nasmon::sampler_loop(c.cc.temp_sec, *st, *fd, temp_fetch),
         nasmon::sampler_loop(c.cc.zfs_sec, *st, *fd, zfs_fetch),
         nasmon::sampler_loop(c.cc.nfs_sec, *st, *fd, nfs_fetch),
+        nasmon::sampler_loop(c.cc.smart_sec, *st, *fd, smart_fetch),
         st->run_writer(), nasmon::serve_http(c.hc, st, fd));
     co_return 0;
 }

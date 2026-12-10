@@ -1,4 +1,9 @@
-// nasmon — collect.cpp : procfs/sysfs scraping + zpool/smartctl fallback
+// nasmon — collect.cpp : procfs/sysfs scraping + smartctl/zpool exec
+//
+// v3: collectors emit one record per entity. Cumulative counters (cpu
+// jiffies, net/io bytes, nfsd counters) are kept in the collector between
+// passes and records carry the deltas; the first pass after startup only
+// establishes baselines and emits nothing for counter kinds.
 #include "collect.hpp"
 
 #include <algorithm>
@@ -14,7 +19,7 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <tuple>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -109,6 +114,46 @@ bool parse_u64(std::string_view s, u64 &out)
     return true;
 }
 
+// leading decimal run of a field: "12,345" -> 12345, "123 (1 2 3)" -> 123
+bool leading_u64(std::string_view s, u64 &out)
+{
+    s = trim(s);
+    u64 v = 0;
+    std::size_t i = 0;
+    while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) ||
+                            s[i] == ','))
+    {
+        if (std::isdigit(static_cast<unsigned char>(s[i])))
+            v = v * 10 + static_cast<u64>(s[i] - '0');
+        ++i;
+    }
+    if (i == 0)
+        return false;
+    out = v;
+    return true;
+}
+
+bool parse_hex(std::string_view s, u64 &out)
+{
+    s = trim(s);
+    if (s.starts_with("0x") || s.starts_with("0X"))
+        s = s.substr(2);
+    u64 v = 0;
+    if (s.empty())
+        return false;
+    for (const char c : s)
+    {
+        if (!std::isxdigit(static_cast<unsigned char>(c)))
+            return false;
+        v = v * 16 + static_cast<u64>(
+            std::isdigit(static_cast<unsigned char>(c))
+                ? c - '0'
+                : (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10));
+    }
+    out = v;
+    return true;
+}
+
 bool parse_f64(std::string_view s, double &out)
 {
     char buf[64];
@@ -144,8 +189,16 @@ std::string basename_of(std::string_view path)
     return std::string(p == std::string_view::npos ? path : path.substr(p + 1));
 }
 
+std::string lower_of(std::string_view s)
+{
+    std::string out(s);
+    for (auto &c : out)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
 // disk-bay mapping from udev: /dev/disk/by-bay/exp-0-disk-1 -> ../../sda
-// gives "sda" -> "exp-0-disk-1" so temperatures can be shown per bay slot
+// gives "sda" -> "exp-0-disk-1" so records can carry a pretty display name
 std::map<std::string, std::string> read_bay_map()
 {
     std::map<std::string, std::string> out;
@@ -252,48 +305,190 @@ cobalt::task<exec_result> exec_capture(std::vector<std::string> args)
     co_return res;
 }
 
-// smartctl temperature fallback, ~0.1-1s per disk, co_awaited
-cobalt::task<std::optional<i32>> query_smart_temp(std::string dev, bool nvme,
-                                                  bool &failed_logged)
+// ---------------------------------------------------------------------------
+// smartctl: one call per disk yields the temperature and the health summary
+// ---------------------------------------------------------------------------
+
+struct smart_info
 {
-    auto r = co_await exec_capture({"smartctl", "-A", std::move(dev)});
-    if (r.exit_code != 0)
+    std::optional<i32> temp_mc;
+    SmartHealth health;
+};
+
+// `nvme` selects the SMART/health log key:value layout; SATA parses the
+// attribute table by attribute name so column shifts cannot misread values
+smart_info parse_smart(std::string_view out, bool nvme)
+{
+    smart_info si;
+
+    const auto passed = [&](std::string_view v) {
+        const auto t = trim(v);
+        if (t == "PASSED" || t == "PASSED!")
+            si.health.status = 1;
+        else if (t == "FAILED")
+            si.health.status = 2;
+    };
+
+    for (const auto line : split_lines(out))
     {
-        if (r.exit_code == 127 && !failed_logged)
+        const auto f = split_ws(line);
+        if (f.empty())
+            continue;
+        const std::string low = lower_of(line);
+
+        if (low.find("overall-health self-assessment test result") !=
+            std::string::npos)
+        {
+            if (f.size() >= 2)
+                passed(f.back());
+            continue;
+        }
+        if (low.find("smart status") != std::string::npos)
+        {
+            if (f.size() >= 2)
+                passed(f.back());
+            continue;
+        }
+
+        if (nvme)
+        {
+            // key:value lines; smartctl renamed some keys across versions,
+            // so match on a lowercase, whitespace-stripped prefix
+            const auto colon = line.find(':');
+            if (colon == std::string_view::npos || f.size() < 2)
+                continue;
+            std::string key = lower_of(line.substr(0, colon));
+            std::string compact;
+            for (const char c : key)
+                if (!std::isspace(static_cast<unsigned char>(c)))
+                    compact += c;
+            const auto val = trim(line.substr(colon + 1));
+
+            if (compact == "criticalwarning")
+            {
+                u64 v = 0;
+                if (parse_hex(val, v))
+                    si.health.status = v == 0 ? 1 : 2;
+            }
+            else if (compact == "temperature")
+            {
+                u64 t = 0;
+                if (leading_u64(val, t) && t > 0 && t <= 100)
+                    si.temp_mc = static_cast<i32>(t * 1000);
+            }
+            else if (compact == "availablespare")
+            {
+                u64 v = 0;
+                if (leading_u64(val, v))
+                    si.health.spare_pct = static_cast<i32>(std::min<u64>(v, 100));
+            }
+            else if (compact == "percentageused")
+            {
+                u64 v = 0;
+                if (leading_u64(val, v))
+                    si.health.wear_pct = static_cast<i32>(v);
+            }
+            else if (compact == "poweronhours")
+            {
+                u64 v = 0;
+                if (leading_u64(val, v))
+                    si.health.power_on_hours = static_cast<i64>(v);
+            }
+            else if (compact == "mediaanddataintegrityerrors" ||
+                     compact == "mediaerrors")
+            {
+                u64 v = 0;
+                if (leading_u64(val, v))
+                    si.health.media_errors = static_cast<i64>(v);
+            }
+            continue;
+        }
+
+        // SATA attribute table rows: id + name + ... + raw value
+        if (f.size() >= 10)
+        {
+            u64 id = 0;
+            if (!parse_u64(f[0], id))
+                continue;
+            const std::string attr = lower_of(f[1]);
+            u64 raw = 0;
+            const bool have_raw = leading_u64(line.substr(
+                static_cast<std::size_t>(f[9].data() - line.data())), raw);
+            if (!have_raw)
+                continue;
+            if (attr == "reallocated_sector_ct" || id == 5)
+                si.health.reallocated = static_cast<i64>(raw);
+            else if (attr == "current_pending_sector" || id == 197)
+                si.health.pending = static_cast<i64>(raw);
+            else if (attr == "offline_uncorrectable" || id == 198)
+                si.health.uncorrectable = static_cast<i64>(raw);
+            else if (attr == "power_on_hours" || id == 12)
+                si.health.power_on_hours = static_cast<i64>(raw);
+            else if (attr == "start_stop_count" || id == 4)
+                si.health.start_stop = static_cast<i64>(raw);
+            else if (attr == "temperature_celsius" || id == 194)
+            {
+                if (raw > 0 && raw <= 100)
+                    si.temp_mc = static_cast<i32>(raw * 1000);
+            }
+        }
+    }
+    return si;
+}
+
+cobalt::task<std::optional<smart_info>> query_smart(std::string dev, bool nvme,
+                                                    bool &failed_logged)
+{
+    auto r = co_await exec_capture({"smartctl", "-A", "-H", dev});
+    if (r.exit_code == 127)
+    {
+        if (!failed_logged)
         {
             std::cerr << "nasmon: smartctl not available, "
-                         "no disk temp fallback\n";
+                         "disk temp/health disabled\n";
             failed_logged = true;
         }
         co_return std::nullopt;
     }
-    // SATA: attribute 194 raw value (f[9]) — the VALUE column (f[3])
-    // is a normalized score, NOT a temperature
-    // NVMe: "Temperature: <n> Celsius"
-    for (const auto line : split_lines(r.out))
+
+    // smartctl exit bits: 2 = open failed / not SMART capable,
+    // 16 = usage error, 32 = system error — nothing to parse in those cases
+    if (r.exit_code & (2 | 16 | 32))
+        co_return std::nullopt;
+
+    auto si = parse_smart(r.out, nvme);
+
+    // does the parsed content say anything at all? a fully -1 record is
+    // not worth storing
+    const auto usable = [](const smart_info &x) {
+        return x.temp_mc.has_value() || x.health.status != 0 ||
+               x.health.power_on_hours >= 0 || x.health.reallocated >= 0 ||
+               x.health.pending >= 0 || x.health.uncorrectable >= 0 ||
+               x.health.media_errors >= 0;
+    };
+
+    // USB bridges need an explicit device type: retry once with -d sat
+    if (!usable(si) && !nvme &&
+        (r.out.find("Please specify device type") != std::string::npos ||
+         r.out.find("Unknown USB bridge") != std::string::npos))
     {
-        const auto f = split_ws(line);
-        if (!nvme && f.size() >= 10 && f[0] == "194")
-        {
-            u64 t = 0;
-            if (parse_u64(f[9], t) && t > 0 && t <= 100)
-                co_return static_cast<i32>(t * 1000);
-            co_return std::nullopt;
-        }
-        if (nvme && f.size() >= 2 && f[0] == "Temperature:")
-        {
-            u64 t = 0;
-            if (parse_u64(f[1], t) && t > 0 && t <= 100)
-                co_return static_cast<i32>(t * 1000);
-            co_return std::nullopt;
-        }
+        r = co_await exec_capture(
+            {"smartctl", "-A", "-H", "-d", "sat", std::move(dev)});
+        if (r.exit_code != 127 && !(r.exit_code & (2 | 16 | 32)))
+            si = parse_smart(r.out, false);
     }
-    co_return std::nullopt;
+
+    // a drive that answers with no SMART content at all gets no records
+    if (!usable(si))
+        co_return std::nullopt;
+
+    co_return si;
 }
 
-cobalt::task<std::vector<Pool>> query_pools(bool &failed_logged)
+cobalt::task<std::vector<std::pair<std::string, Pool>>> query_pools(
+    bool &failed_logged)
 {
-    std::vector<Pool> out;
+    std::vector<std::pair<std::string, Pool>> out;
     auto r = co_await exec_capture({"zpool", "list", "-p", "-H", "-o",
                                     "name,size,alloc,free,frag,cap,health"});
     if (r.exit_code == 127 && !failed_logged)
@@ -309,7 +504,6 @@ cobalt::task<std::vector<Pool>> query_pools(bool &failed_logged)
         if (f.size() < 7)
             continue;
         Pool p{};
-        copy_field(p.name, f[0]);
         (void)parse_u64(f[1], p.size);
         (void)parse_u64(f[2], p.alloc);
         const auto pct = [](std::string_view v) {
@@ -321,7 +515,7 @@ cobalt::task<std::vector<Pool>> query_pools(bool &failed_logged)
         p.frag_pct = pct(f[4]);
         p.cap_pct = pct(f[5]);
         copy_field(p.health, f[6]);
-        out.push_back(p);
+        out.emplace_back(std::string(f[0]), p);
     }
     co_return out;
 }
@@ -330,7 +524,27 @@ cobalt::task<std::vector<Pool>> query_pools(bool &failed_logged)
 // procfs scrapers
 // ---------------------------------------------------------------------------
 
-void read_cpu_stat(CpuRecord &s)
+// cumulative jiffies of the aggregate "cpu" line (user nice sys idle iowait
+// irq softirq steal ...); the collector turns these into busy_pct via deltas
+void read_cpu_jiffies(std::array<u64, 8> &out)
+{
+    std::string text;
+    if (!read_file("/proc/stat", text))
+        return;
+    for (const auto line : split_lines(text))
+    {
+        const auto f = split_ws(line);
+        if (f.size() >= 2 && f[0] == "cpu")
+        {
+            int i = 0;
+            for (std::size_t k = 1; k < f.size() && i < 8; ++k, ++i)
+                (void)parse_u64(f[k], out[i]);
+            return;
+        }
+    }
+}
+
+void read_cpu_meta(CpuRecord &s)
 {
     std::string text;
     if (!read_file("/proc/stat", text))
@@ -340,13 +554,7 @@ void read_cpu_stat(CpuRecord &s)
         const auto f = split_ws(line);
         if (f.empty())
             continue;
-        if (f[0] == "cpu" && f.size() >= 2)
-        {
-            int i = 0;
-            for (std::size_t k = 1; k < f.size() && i < 8; ++k, ++i)
-                (void)parse_u64(f[k], s.cpu[i]);
-        }
-        else if (f[0] == "procs_running" && f.size() >= 2)
+        if (f[0] == "procs_running" && f.size() >= 2)
         {
             u64 v = 0;
             if (parse_u64(f[1], v))
@@ -405,7 +613,19 @@ void read_load_uptime(CpuRecord &s)
     }
 }
 
-void read_net_dev(NetRecord &s)
+// physical NICs only: /sys/class/net/<n>/device exists exclusively for
+// hardware ports, so lo/virbr0/docker0/br-*/veth*/vlan/bond slaves drop out
+bool is_physical_net(std::string_view name)
+{
+    if (name == "lo")
+        return false;
+    struct stat st;
+    return ::stat(("/sys/class/net/" + std::string(name) + "/device").c_str(),
+                  &st) == 0;
+}
+
+// cumulative rx/tx bytes of every physical NIC, keyed by name
+void read_net_dev(std::map<std::string, std::pair<u64, u64>> &out)
 {
     std::string text;
     if (!read_file("/proc/net/dev", text))
@@ -416,19 +636,13 @@ void read_net_dev(NetRecord &s)
         if (colon == std::string_view::npos)
             continue;
         const auto name = trim(line.substr(0, colon));
-        if (name == "lo")
+        if (!is_physical_net(name))
             continue;
         const auto f = split_ws(line.substr(colon + 1));
         u64 rx = 0, tx = 0;
         // bytes packets errs drop fifo frame compressed multicast | same for tx
         if (f.size() >= 9 && parse_u64(f[0], rx) && parse_u64(f[8], tx))
-        {
-            NetDev e{};
-            copy_field(e.name, name);
-            e.rx = rx;
-            e.tx = tx;
-            s.devices.push_back(e);
-        }
+            out[std::string(name)] = {rx, tx};
     }
 }
 
@@ -458,7 +672,8 @@ bool is_physical_disk_name(std::string_view n)
     return false;
 }
 
-void read_diskstats(DiskRecord &s)
+// cumulative sector/ms counters of every physical disk, keyed by name
+void read_diskstats(std::map<std::string, std::array<u64, 3>> &out)
 {
     std::string text;
     if (!read_file("/proc/diskstats", text))
@@ -468,26 +683,24 @@ void read_diskstats(DiskRecord &s)
         const auto f = split_ws(line);
         if (f.size() < 13 || !is_physical_disk_name(f[2]))
             continue;
-        DiskDev e{};
-        copy_field(e.name, f[2]);
-        // ... reads_completed reads_merged sectors_read ms_reading
-        //     writes_completed writes_merged sectors_written ms_writing
-        //     ios_in_progress ms_doing_io weighted_ms
-        (void)parse_u64(f[5], e.rd_sec);
-        (void)parse_u64(f[9], e.wr_sec);
-        (void)parse_u64(f[12], e.io_ticks_ms);
-        s.devices.push_back(e);
+        std::array<u64, 3> v{};
+        // ... rd_sec rd ... wr_sec ... io_ticks(f[12])
+        (void)parse_u64(f[5], v[0]);
+        (void)parse_u64(f[9], v[1]);
+        (void)parse_u64(f[12], v[2]);
+        out[std::string(f[2])] = v;
     }
 }
 
 // ---------------------------------------------------------------------------
-// temperatures
+// hwmon temperatures: one record per sensor
 // ---------------------------------------------------------------------------
 
-// scan /sys/class/hwmon; returns disk names (sdX) whose temperature hwmon
-// already covers (e.g. the drivetemp module), so smartctl can skip them
-void read_hwmon_temps(TempRecord &s, std::set<std::string> &covered_disks,
-                      const std::map<std::string, std::string> &bays)
+// scan /sys/class/hwmon; disk-backed sensors are keyed by their kernel
+// device name (sda, nvme0) so they dedup against the smart source; other
+// chips (k10temp, nct6779, ...) keep chip[+label] as the entity
+void collect_hwmon_temps(std::vector<TypedSample> &out, u64 now,
+                         const std::map<std::string, std::string> &bays)
 {
     for (const auto &hw : list_dir("/sys/class/hwmon"))
     {
@@ -499,7 +712,10 @@ void read_hwmon_temps(TempRecord &s, std::set<std::string> &covered_disks,
         if (chip.empty())
             continue;
 
-        // device identity (nvme0, sda, ...) via the hwmonN/device symlink
+        // device identity (nvme0, sda, ...) so sensors dedup against the
+        // smart source. drivetemp's device symlink points at the ata/usb
+        // host, not the block layer, so prefer the "/block/<name>" component
+        // embedded in the symlink target when present.
         std::string devname;
         {
             char buf[256];
@@ -507,12 +723,29 @@ void read_hwmon_temps(TempRecord &s, std::set<std::string> &covered_disks,
             if (n > 0)
             {
                 buf[n] = '\0';
-                devname = basename_of(buf);
+                const std::string link(buf);
+                if (const auto p = link.find("/block/"); p != std::string::npos)
+                {
+                    const auto start = p + strlen("/block/");
+                    const auto end = link.find('/', start);
+                    devname = link.substr(start,
+                        end == std::string::npos ? std::string::npos : end - start);
+                }
+                if (devname.empty())
+                    devname = basename_of(link);
             }
+        }
+        // nvme namespaces appear as nvme0n1 in the block layer; the smart
+        // source keys controllers as nvme0, so strip the namespace suffix
+        if (devname.starts_with("nvme"))
+        {
+            if (const auto pos = devname.find('n', 4); pos != std::string::npos)
+                devname = devname.substr(0, pos);
         }
         const bool useful_dev =
             devname.starts_with("nvme") || devname.starts_with("sd");
 
+        int unnamed_idx = 0;
         for (const auto &t : list_dir(base))
         {
             if (!t.starts_with("temp") || !t.ends_with("_input"))
@@ -526,67 +759,41 @@ void read_hwmon_temps(TempRecord &s, std::set<std::string> &covered_disks,
             if (v == 0 || v > 150000)  // dead/invalid sensor reads
                 continue;
 
-            std::string label = chip;
-            if (useful_dev)
-                label += " " + devname;
-            std::string lbl_file =
+            std::string entity = chip;
+            std::string display;
+            std::string label;
+            const std::string lbl_file =
                 t.substr(0, t.size() - strlen("_input")) + "_label";
             if (std::string sl; read_file(base + "/" + lbl_file, sl))
-                if (const auto l = trim(sl); !l.empty())
-                    label += " " + std::string(l);
+                label = std::string(trim(sl));
 
-            // drivetemp's sensor label carries the sdX name
-            std::string bay;
-            for (const auto &word : split_ws(label))
-                if (word.starts_with("sd") && word.size() == 3)
-                {
-                    covered_disks.insert(std::string(word));
-                    if (const auto it = bays.find(std::string(word)); it != bays.end())
-                        bay = it->second;
-                }
-            if (!bay.empty())
-                label = bay + " " + label;
+            if (useful_dev)
+            {
+                entity = devname;
+                if (!label.empty())
+                    display = label;
+                if (const auto it = bays.find(devname); it != bays.end())
+                    display = it->second + " " + devname;
+            }
+            else
+            {
+                if (!label.empty())
+                    entity += " " + label;
+                else
+                    entity += "-" + std::to_string(++unnamed_idx);
+                display = entity;
+            }
 
-            Temp e{};
-            copy_field(e.label, label);
-            e.mcelsius = static_cast<i32>(v);
-            s.sensors.push_back(e);
+            TypedSample s;
+            s.type = SampleType::temp;
+            s.source = Source::hwmon;
+            s.ts = now;
+            s.entity = std::move(entity);
+            s.display = std::move(display);
+            s.data = TempRecord{Temp{static_cast<i32>(v)}};
+            out.push_back(std::move(s));
         }
     }
-}
-
-}  // namespace
-
-// ---------------------------------------------------------------------------
-
-namespace {
-
-// canonical temperature display order:
-//   0 = NVMe (nvme<N>), 1 = bay disk (exp-0-disk-N ...), 2 = other disks
-//   (sdX), 3 = board/CPU sensors (k10temp, nct6779, ...)
-// each group sorted by the trailing/inner number (nvme2 < nvme10),
-// then lexicographically
-std::tuple<int, u64, std::string_view> temp_sort_key(std::string_view label)
-{
-    const auto digits_after = [&](std::string_view prefix, std::size_t from) {
-        std::size_t i = from;
-        while (i < label.size() && std::isdigit(static_cast<unsigned char>(label[i])))
-            ++i;
-        u64 v = 0;
-        (void)parse_u64(label.substr(from, i - from), v);
-        return v;
-    };
-    if (label.starts_with("nvme") && label.size() > 4)
-        return {0, digits_after("", 4), label};
-    if (const auto p = label.find("disk-"); p != std::string_view::npos)
-    {
-        std::size_t d = p + 5;
-        if (d < label.size() && std::isdigit(static_cast<unsigned char>(label[d])))
-            return {1, digits_after("", d), label};
-    }
-    if (label.starts_with("sd") && label.size() == 3)
-        return {2, 0, label};
-    return {3, 0, label};
 }
 
 // ---------------------------------------------------------------------------
@@ -602,7 +809,7 @@ std::string_view unquote(std::string_view s)
 }
 
 // /proc/net/rpc/nfsd: one line per statistics group, whitespace fields.
-// See the kernel's knfsd-stats doc for the field order.
+// Raw cumulative values land in `rec`; collect_nfs turns them into deltas.
 void read_nfsd_stats(NfsRecord &rec)
 {
     std::string text;
@@ -765,31 +972,96 @@ void read_nfs_clients(NfsRecord &rec)
     }
 }
 
+// subtract the previous raw counters, clamping to 0 on counter resets
+u64 delta(u64 cur, u64 prev)
+{
+    return cur > prev ? cur - prev : 0;
+}
+
 }  // namespace
+
+// ---------------------------------------------------------------------------
 
 std::vector<TypedSample> collector::collect_fast()
 {
     const u64 now = static_cast<u64>(::time(nullptr));
+    std::vector<TypedSample> out;
 
-    CpuRecord cpu;
-    read_cpu_stat(cpu);
-    read_load_uptime(cpu);
+    // cpu busy% from the jiffies delta against the previous pass; the very
+    // first pass only stores the baseline and emits nothing
+    std::array<u64, 8> jiffies{};
+    read_cpu_jiffies(jiffies);
+    if (cpu_valid_)
+    {
+        CpuRecord cpu;
+        read_cpu_meta(cpu);
+        read_load_uptime(cpu);
+        u64 total = 0, idle = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            total += delta(jiffies[i], prev_cpu_[i]);
+            if (i == 3 || i == 4)  // idle + iowait
+                idle += delta(jiffies[i], prev_cpu_[i]);
+        }
+        cpu.busy_pct = total > 0 ? static_cast<float>(100.0 * (1.0 - static_cast<double>(idle) / static_cast<double>(total))) : 0.0f;
+        out.push_back(TypedSample{SampleType::cpu, Source::procfs, now,
+                                  "", "", std::move(cpu)});
+    }
+    prev_cpu_ = jiffies;
+    cpu_valid_ = true;
 
     RamRecord ram;
     read_meminfo(ram);
+    out.push_back(TypedSample{SampleType::ram, Source::procfs, now, "", "",
+                              std::move(ram)});
 
-    NetRecord net;
+    // one record per physical NIC, rx/tx as byte deltas
+    std::map<std::string, std::pair<u64, u64>> net;
     read_net_dev(net);
+    for (const auto &[name, c] : net)
+    {
+        const auto it = prev_net_.find(name);
+        if (it != prev_net_.end() && now > it->second.ts)
+        {
+            NetRecord rec;
+            rec.d.rx_delta = delta(c.first, it->second.rx);
+            rec.d.tx_delta = delta(c.second, it->second.tx);
+            TypedSample s;
+            s.type = SampleType::net;
+            s.source = Source::procfs;
+            s.ts = now;
+            s.entity = name;
+            s.display = name;
+            s.data = std::move(rec);
+            out.push_back(std::move(s));
+        }
+        prev_net_[name] = {c.first, c.second, now};
+    }
 
-    DiskRecord disk;
-    read_diskstats(disk);
+    // one record per physical disk, rd/wr/io_ticks as deltas
+    std::map<std::string, std::array<u64, 3>> disks;
+    read_diskstats(disks);
+    for (const auto &[name, c] : disks)
+    {
+        const auto it = prev_io_.find(name);
+        if (it != prev_io_.end() && now > it->second.ts)
+        {
+            IoRecord rec;
+            rec.d.rd_delta = delta(c[0], it->second.rd);
+            rec.d.wr_delta = delta(c[1], it->second.wr);
+            rec.d.io_ticks_ms_delta = delta(c[2], it->second.ticks);
+            TypedSample s;
+            s.type = SampleType::io;
+            s.source = Source::procfs;
+            s.ts = now;
+            s.entity = name;
+            s.display = name;
+            s.data = std::move(rec);
+            out.push_back(std::move(s));
+        }
+        prev_io_[name] = {c[0], c[1], c[2], now};
+    }
 
-    std::vector<TypedSample> out;
-    out.reserve(4);
-    out.push_back(TypedSample{SampleType::cpu, now, std::move(cpu)});
-    out.push_back(TypedSample{SampleType::ram, now, std::move(ram)});
-    out.push_back(TypedSample{SampleType::net, now, std::move(net)});
-    out.push_back(TypedSample{SampleType::disk, now, std::move(disk)});
     return out;
 }
 
@@ -842,9 +1114,9 @@ TypedSample collector::collect_proc()
 
         const u64 total = ut + st;
         const auto it = prev_proc_cpu_.find(pid);
-        const u64 delta = (it != prev_proc_cpu_.end() && total > it->second)
-                              ? total - it->second
-                              : 0;
+        const u64 dcpu = (it != prev_proc_cpu_.end() && total > it->second)
+                             ? total - it->second
+                             : 0;
         next_prev[pid] = total;
 
         // All kernel threads (PF_KTHREAD) are aggregated into one
@@ -854,7 +1126,7 @@ TypedSample collector::collect_proc()
         constexpr u64 pf_kthread = 0x00200000ULL;
         if ((flags & pf_kthread) != 0 || ppid == 2 || pid == 2)
         {
-            kernel_delta += delta;
+            kernel_delta += dcpu;
             continue;
         }
 
@@ -862,7 +1134,7 @@ TypedSample collector::collect_proc()
         row.pid = pid;
         row.comm = stat.substr(lp + 1, rp - lp - 1);
         row.cpu_total = total;
-        row.cpu_delta = delta;
+        row.cpu_delta = dcpu;
 
         if (std::string statm; read_file("/proc/" + d + "/statm", statm))
         {
@@ -933,91 +1205,204 @@ TypedSample collector::collect_proc()
         }
     }
 
-    return TypedSample{SampleType::proc, now, std::move(rec)};
+    return TypedSample{SampleType::proc, Source::procfs, now, "", "",
+                       std::move(rec)};
 }
 
-TypedSample collector::collect_nfs()
+std::optional<TypedSample> collector::collect_nfs()
 {
     const u64 now = static_cast<u64>(::time(nullptr));
 
+    // raw cumulative counters from procfs
+    NfsRecord raw;
+    read_nfsd_stats(raw);
+    if (raw.present)  // no point probing nfsd's own fs when it is not loaded
+    {
+        read_pool_stats(raw);
+        read_nfs_clients(raw);
+    }
+
+    // build the emitted record: counters are deltas against the previous
+    // pass, threads/th_hist/clients are instantaneous
     NfsRecord rec;
-    read_nfsd_stats(rec);
-    if (rec.present)  // no point probing nfsd's own fs when it is not loaded
+    rec.present = raw.present;
+    rec.threads = raw.threads;
+    std::copy(std::begin(raw.th_hist), std::end(raw.th_hist),
+              std::begin(rec.th_hist));
+    rec.clients = raw.clients;
+
+    if (!raw.present)
     {
-        read_pool_stats(rec);
-        read_nfs_clients(rec);
+        // nfsd absent: a present=0 record keeps the dashboard honest, and
+        // the baseline is dropped so a later reload starts fresh
+        nfs_valid_ = false;
+        return TypedSample{SampleType::nfs, Source::procfs, now, "", "",
+                           std::move(rec)};
     }
 
-    return TypedSample{SampleType::nfs, now, std::move(rec)};
+    if (!nfs_valid_)
+    {
+        // first pass with nfsd loaded: establish the baseline, emit nothing
+        prev_nfs_ = raw;
+        prev_nfs_pools_.clear();
+        for (const auto &p : raw.pools)
+            prev_nfs_pools_[p.pool] = p;
+        nfs_valid_ = true;
+        return std::nullopt;
+    }
+
+    rec.full_cnt = delta(raw.full_cnt, prev_nfs_.full_cnt);
+    rec.rc_hits = delta(raw.rc_hits, prev_nfs_.rc_hits);
+    rec.rc_misses = delta(raw.rc_misses, prev_nfs_.rc_misses);
+    rec.rc_nocache = delta(raw.rc_nocache, prev_nfs_.rc_nocache);
+    rec.fh_stale = delta(raw.fh_stale, prev_nfs_.fh_stale);
+    rec.fh_lookups = delta(raw.fh_lookups, prev_nfs_.fh_lookups);
+    rec.fh_anon = delta(raw.fh_anon, prev_nfs_.fh_anon);
+    rec.fh_dir_nocache = delta(raw.fh_dir_nocache, prev_nfs_.fh_dir_nocache);
+    rec.fh_file_nocache = delta(raw.fh_file_nocache, prev_nfs_.fh_file_nocache);
+    rec.io_read = delta(raw.io_read, prev_nfs_.io_read);
+    rec.io_write = delta(raw.io_write, prev_nfs_.io_write);
+    rec.rpc_calls = delta(raw.rpc_calls, prev_nfs_.rpc_calls);
+    rec.rpc_badcalls = delta(raw.rpc_badcalls, prev_nfs_.rpc_badcalls);
+    rec.rpc_badfmt = delta(raw.rpc_badfmt, prev_nfs_.rpc_badfmt);
+    rec.rpc_badauth = delta(raw.rpc_badauth, prev_nfs_.rpc_badauth);
+    rec.rpc_badclnt = delta(raw.rpc_badclnt, prev_nfs_.rpc_badclnt);
+    rec.v3_calls = delta(raw.v3_calls, prev_nfs_.v3_calls);
+    rec.v4_calls = delta(raw.v4_calls, prev_nfs_.v4_calls);
+
+    for (const auto &p : raw.pools)
+    {
+        NfsPool q = p;
+        if (const auto it = prev_nfs_pools_.find(p.pool);
+            it != prev_nfs_pools_.end())
+        {
+            q.arrived = delta(p.arrived, it->second.arrived);
+            q.enqueued = delta(p.enqueued, it->second.enqueued);
+            q.woken = delta(p.woken, it->second.woken);
+            q.timedout = delta(p.timedout, it->second.timedout);
+        }
+        else
+        {
+            q.arrived = q.enqueued = q.woken = q.timedout = 0;
+        }
+        rec.pools.push_back(q);
+    }
+
+    prev_nfs_ = raw;
+    prev_nfs_pools_.clear();
+    for (const auto &p : raw.pools)
+        prev_nfs_pools_[p.pool] = p;
+
+    return TypedSample{SampleType::nfs, Source::procfs, now, "", "",
+                       std::move(rec)};
 }
 
-cobalt::task<TypedSample> collector::collect_temp()
+std::vector<TypedSample> collector::collect_temp()
 {
     const u64 now = static_cast<u64>(::time(nullptr));
+    bays_ = read_bay_map();
 
-    // hwmon first, smartctl fallback for SATA disks without drivetemp and
-    // NVMe controllers without an hwmon chip
-    const auto bays = read_bay_map();
-    std::set<std::string> covered;
-    TempRecord rec;
-    read_hwmon_temps(rec, covered, bays);
-
-    // smartctl costs ~0.1-1s per disk: refresh the cache only every
-    // smart_sec seconds, serve cached values in between
-    if (now - last_smart_ >= static_cast<u64>(std::max(cfg_.smart_sec, 1)))
-    {
-        last_smart_ = now;
-        smart_temps_.clear();
-
-        for (const auto &blk : list_dir("/sys/block"))
-        {
-            if (!blk.starts_with("sd") || blk.size() != 3)
-                continue;
-            if (covered.contains(blk))
-                continue;
-            if (const auto t = co_await query_smart_temp(
-                    "/dev/" + blk, false, smartctl_failed_logged_))
-            {
-                // prefer the bay-slot name (exp-0-disk-N) so the user
-                // knows which cage slot the disk lives in
-                const auto it = bays.find(blk);
-                smart_temps_[it != bays.end() ? it->second + " " + blk : blk] =
-                    t.value();
-            }
-        }
-        for (const auto &nv : list_dir("/sys/class/nvme"))
-        {
-            if (const auto t = co_await query_smart_temp(
-                    "/dev/" + nv, true, smartctl_failed_logged_))
-                smart_temps_[nv] = t.value();
-        }
-    }
-    for (const auto &[disk, mc] : smart_temps_)
-    {
-        Temp e{};
-        copy_field(e.label, disk);  // "sda" or bay name like "exp-0-disk-1 sda"
-        e.mcelsius = mc;
-        rec.sensors.push_back(e);
-    }
-
-    // canonical ordering so every consumer (API, dashboard) sees
-    // nvme -> bay disks -> other disks -> board sensors, stable across runs
-    std::sort(rec.sensors.begin(), rec.sensors.end(),
-              [](const Temp &a, const Temp &b) {
-                  return temp_sort_key(field(a.label)) < temp_sort_key(field(b.label));
-              });
-
-    co_return TypedSample{SampleType::temp, now, std::move(rec)};
+    std::vector<TypedSample> out;
+    collect_hwmon_temps(out, now, bays_);
+    return out;
 }
 
-cobalt::task<TypedSample> collector::collect_zfs()
+cobalt::task<std::vector<TypedSample>> collector::collect_zfs()
 {
     const u64 now = static_cast<u64>(::time(nullptr));
+    std::vector<TypedSample> out;
 
-    ZfsRecord rec;
-    rec.pools = co_await query_pools(zpool_failed_logged_);
+    const auto pools = co_await query_pools(zpool_failed_logged_);
+    for (const auto &[name, p] : pools)
+    {
+        TypedSample s;
+        s.type = SampleType::zfs;
+        s.source = Source::zpool;
+        s.ts = now;
+        s.entity = name;
+        s.display = name;
+        s.data = ZfsRecord{p};
+        out.push_back(std::move(s));
+    }
+    co_return out;
+}
 
-    co_return TypedSample{SampleType::zfs, now, std::move(rec)};
+cobalt::task<std::vector<TypedSample>> collector::collect_smart()
+{
+    const u64 now = static_cast<u64>(::time(nullptr));
+    bays_ = read_bay_map();
+
+    std::vector<TypedSample> out;
+
+    // SATA whole disks (sdX only, partitions excluded)
+    for (const auto &blk : list_dir("/sys/block"))
+    {
+        if (!blk.starts_with("sd") || blk.size() != 3)
+            continue;
+        const auto info = co_await query_smart("/dev/" + blk, false,
+                                               smartctl_failed_logged_);
+        if (!info.has_value())
+            continue;
+        const std::string display =
+            bays_.contains(blk) ? bays_[blk] + " " + blk : blk;
+
+        if (info->temp_mc.has_value())
+        {
+            TypedSample s;
+            s.type = SampleType::smart_temp;
+            s.source = Source::smart;
+            s.ts = now;
+            s.entity = blk;
+            s.display = display;
+            s.data = SmartTempRecord{SmartTemp{*info->temp_mc}};
+            out.push_back(std::move(s));
+        }
+        {
+            TypedSample s;
+            s.type = SampleType::smart_health;
+            s.source = Source::smart;
+            s.ts = now;
+            s.entity = blk;
+            s.display = display;
+            s.data = info->health;
+            out.push_back(std::move(s));
+        }
+    }
+
+    // NVMe controllers (nvme0 etc.) — one record pair each
+    for (const auto &nv : list_dir("/sys/class/nvme"))
+    {
+        if (!nv.starts_with("nvme"))
+            continue;
+        const auto info = co_await query_smart("/dev/" + nv, true,
+                                               smartctl_failed_logged_);
+        if (!info.has_value())
+            continue;
+
+        if (info->temp_mc.has_value())
+        {
+            TypedSample s;
+            s.type = SampleType::smart_temp;
+            s.source = Source::smart;
+            s.ts = now;
+            s.entity = nv;
+            s.display = nv;
+            s.data = SmartTempRecord{SmartTemp{*info->temp_mc}};
+            out.push_back(std::move(s));
+        }
+        {
+            TypedSample s;
+            s.type = SampleType::smart_health;
+            s.source = Source::smart;
+            s.ts = now;
+            s.entity = nv;
+            s.display = nv;
+            s.data = info->health;
+            out.push_back(std::move(s));
+        }
+    }
+
+    co_return out;
 }
 
 }  // namespace nasmon

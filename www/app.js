@@ -1,4 +1,10 @@
 // nasmon dashboard — vanilla JS, no external assets
+//
+// v3 data model: every series is identified by a key like "io:sda:procfs"
+// or "temp:exp-0-disk-1 sda:hwmon". The backend stores per-entity records;
+// counter kinds store deltas between passes, so rates here are
+// sum(deltas) / Δts. Duplicate temperature sources (hwmon vs smart) are
+// already deduplicated server-side.
 (() => {
 "use strict";
 
@@ -6,13 +12,12 @@ const $ = id => document.getElementById(id);
 const rangeSecs = [600, 3600, 21600, 86400];
 let range = 3600;
 let interval = 5;
-let history = [];        // typed records, ascending by ts
-let latest = {};         // type -> newest record
-let meta = {};
+let meta = { series: [] };
+let history = {};   // key -> {kind, entity, display, source, points:[{ts,data}]}
+let lastTs = {};    // key -> newest ts already ingested
 let ws = null;
 let wsRetry = 0;
 let cmdId = 0;
-let lastTs = {};         // type -> newest ts already rendered
 let pingTimer = 0;
 let firstOpen = true;
 
@@ -40,7 +45,8 @@ const fmtCount = n => n == null ? "–"
   : n >= 1e6 ? (n / 1e6).toFixed(1) + "M"
   : n >= 1e3 ? (n / 1e3).toFixed(1) + "k"
   : String(n);
-// client names come from remote hosts: never inject them as raw HTML
+const fmtHours = h => h == null || h < 0 ? "–" : fmtCount(h) + "h";
+// client names and bay labels come from outside: never inject raw HTML
 const esc = s => String(s).replace(/[&<>"']/g,
   c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -50,37 +56,30 @@ async function jget(url) {
   return r.json();
 }
 
-// cpu busy % between two consecutive cpu records (jiffie deltas)
-function cpuBusy(cur, prev) {
-  if (!prev) return null;
-  const a = cur.data.cpu, b = prev.data.cpu;
-  let total = 0;
-  for (let i = 0; i < 8; i++) total += a[i] - b[i];
-  const idle = (a[3] + a[4]) - (b[3] + b[4]);
-  if (total <= 0) return 0;
-  return Math.max(0, Math.min(100, 100 * (1 - idle / total)));
+// ---------------------------------------------------------------- series
+
+function seriesKeys(kind) {
+  return Object.keys(history).filter(k => history[k].kind === kind);
 }
 
-const sumBy = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
-
-function netRate(cur, prev) {
-  if (!prev) return null;
-  const dt = cur.ts - prev.ts;
-  if (dt <= 0) return null;
-  const c = cur.data.devices, p = prev.data.devices;
-  const rx = sumBy(c, n => n.rx) - sumBy(p, n => n.rx);
-  const tx = sumBy(c, n => n.tx) - sumBy(p, n => n.tx);
-  return { rx: Math.max(0, rx) / dt, tx: Math.max(0, tx) / dt };
+function latestOf(key) {
+  const h = history[key];
+  return h && h.points.length ? h.points[h.points.length - 1] : null;
 }
 
-function ioRate(cur, prev) {
-  if (!prev) return null;
-  const dt = cur.ts - prev.ts;
-  if (dt <= 0) return null;
-  const c = cur.data.devices, p = prev.data.devices;
-  const rd = sumBy(c, d => d.rd) - sumBy(p, d => d.rd);
-  const wr = sumBy(c, d => d.wr) - sumBy(p, d => d.wr);
-  return { rd: Math.max(0, rd) * 512 / dt, wr: Math.max(0, wr) * 512 / dt };
+// sum deltas of several series per timestamp bucket, divide by Δts
+function sumRate(keys, field, scale = 1) {
+  const buckets = new Map();
+  for (const k of keys)
+    for (const p of history[k].points)
+      buckets.set(p.ts, (buckets.get(p.ts) ?? 0) + (p.data[field] ?? 0));
+  const sorted = [...buckets.entries()].sort((a, b) => a[0] - b[0]);
+  const pts = [];
+  for (let i = 1; i < sorted.length; i++) {
+    const dt = sorted[i][0] - sorted[i - 1][0];
+    if (dt > 0) pts.push({ t: sorted[i][0], v: Math.max(0, sorted[i][1]) * scale / dt });
+  }
+  return pts;
 }
 
 // ---------------------------------------------------------------- charts
@@ -120,8 +119,15 @@ function drawChart(chart) {
   const cw = w - padL - padR, ch = h - padT - padB;
   if (cw <= 0 || ch <= 0) return;
 
-  const now = Date.now() / 1000;
-  const t0 = now - range, t1 = now;
+  // anchor the window to this chart's newest sample, not the wall clock:
+  // a chart with no fresh data stays frozen, and browser/server clock skew
+  // no longer leaves a gap at the right edge. hidden series still count so
+  // toggling a chip does not shift the window.
+  let t1 = 0;
+  for (const s of chart.series)
+    if (s.pts.length && s.pts[s.pts.length - 1].t > t1) t1 = s.pts[s.pts.length - 1].t;
+  if (!t1) return;  // nothing sampled yet: leave the canvas blank
+  const t0 = t1 - range;
 
   let ymax = chart.pct ? 100 : 0;
   for (const s of chart.series) {
@@ -208,31 +214,45 @@ function drawChart(chart) {
 
 // ---------------------------------------------------------- data plumbing
 
-// typed records of one kind, in arrival order (monotonic per type)
-function recordsOf(type) {
-  return history.filter(r => r.type === type);
+// rebuild all derived series from the grouped history
+function rebuildSeries() {
+  charts.cpu.series[0].pts = [];
+  charts.mem.series[0].pts = [];
+  charts.net.series.forEach(s => s.pts = []);
+  charts.io.series.forEach(s => s.pts = []);
+
+  for (const k of seriesKeys("cpu"))
+    for (const p of history[k].points)
+      charts.cpu.series[0].pts.push({ t: p.ts, v: p.data.busy });
+
+  for (const k of seriesKeys("ram"))
+    for (const p of history[k].points)
+      if (p.data.total > 0)
+        charts.mem.series[0].pts.push({ t: p.ts, v: 100 * (p.data.total - p.data.avail) / p.data.total });
+
+  charts.net.series[0].pts = sumRate(seriesKeys("net"), "rx");
+  charts.net.series[1].pts = sumRate(seriesKeys("net"), "tx");
+  charts.io.series[0].pts = sumRate(seriesKeys("io"), "rd", 512);
+  charts.io.series[1].pts = sumRate(seriesKeys("io"), "wr", 512);
+
+  rebuildTempSeries();
 }
 
-// temperature-history chart: one series per sensor, rebuilt from history
+// one line per temperature series (deduplicated by the backend);
+// disk temps live in the smart_temp kind, board temps in temp
 function rebuildTempSeries() {
-  const temps = recordsOf("temp");
-  const labels = [];
-  const seen = new Set();
-  for (const r of temps)
-    for (const s of r.data.sensors)
-      if (!seen.has(s.label)) { seen.add(s.label); labels.push(s.label); }
-
+  const keys = [...seriesKeys("temp"), ...seriesKeys("smart_temp")];
   const prevOn = new Map(charts.temp.series.map(x => [x.name, x.on]));
-  charts.temp.series = labels.map((l, i) => ({
-    name: l,
+
+  charts.temp.series = keys.map((k, i) => ({
+    key: k,
+    name: history[k].display || history[k].entity || k,
     color: `hsl(${(i * 137.5) % 360} 70% 60%)`,
-    pts: [],
-    on: prevOn.has(l) ? prevOn.get(l) : undefined,
+    pts: history[k].points.map(p => ({ t: p.ts, v: p.data.c })),
+    on: prevOn.has(history[k].display || history[k].entity)
+      ? prevOn.get(history[k].display || history[k].entity)
+      : undefined,
   }));
-  const byLabel = new Map(charts.temp.series.map(x => [x.name, x]));
-  for (const r of temps)
-    for (const s of r.data.sensors)
-      byLabel.get(s.label)?.pts.push({ t: r.ts, v: s.c });
 
   // first load: enable the three hottest sensors so the chart isn't empty
   if (prevOn.size === 0 && charts.temp.series.length) {
@@ -242,73 +262,50 @@ function rebuildTempSeries() {
   }
 }
 
-// rebuild all derived series from the full typed record array
-function rebuildSeries() {
-  charts.cpu.series[0].pts = [];
-  charts.mem.series[0].pts = [];
-  charts.net.series.forEach(s => s.pts = []);
-  charts.io.series.forEach(s => s.pts = []);
-
-  const cpu = recordsOf("cpu");
-  for (let i = 1; i < cpu.length; i++) {
-    const v = cpuBusy(cpu[i], cpu[i - 1]);
-    if (v !== null) charts.cpu.series[0].pts.push({ t: cpu[i].ts, v });
-  }
-
-  for (const r of recordsOf("ram")) {
-    const d = r.data;
-    if (d.total > 0)
-      charts.mem.series[0].pts.push({ t: r.ts, v: 100 * (d.total - d.avail) / d.total });
-  }
-
-  const net = recordsOf("net");
-  for (let i = 1; i < net.length; i++) {
-    const r = netRate(net[i], net[i - 1]);
-    if (r) {
-      charts.net.series[0].pts.push({ t: net[i].ts, v: r.rx });
-      charts.net.series[1].pts.push({ t: net[i].ts, v: r.tx });
-    }
-  }
-
-  const disk = recordsOf("disk");
-  for (let i = 1; i < disk.length; i++) {
-    const r = ioRate(disk[i], disk[i - 1]);
-    if (r) {
-      charts.io.series[0].pts.push({ t: disk[i].ts, v: r.rd });
-      charts.io.series[1].pts.push({ t: disk[i].ts, v: r.wr });
-    }
-  }
-
-  rebuildTempSeries();
-}
-
-// replace the whole dataset (initial load, range switch, reconnect)
-function resetFromRecords(batch) {
-  history = (batch || []).slice().sort((a, b) => a.ts - b.ts);
-  latest = {};
+// replace the whole dataset from /api/history's grouped object
+function resetFromHistory(grouped) {
+  history = {};
   lastTs = {};
-  for (const r of history) {
-    if (!r || !r.type || !r.ts) continue;
-    lastTs[r.type] = r.ts;
-    latest[r.type] = r;
+  for (const [key, g] of Object.entries(grouped || {})) {
+    const points = (g.points || []).map(p => ({ ts: p.ts, data: p.data }));
+    history[key] = {
+      kind: g.kind, entity: g.entity || "",
+      display: g.display || g.entity || g.kind, source: g.source, points,
+    };
+    if (points.length) lastTs[key] = points[points.length - 1].ts;
   }
 }
 
-// merge one pushed sample array; records arrive per type and per interval
+// merge one pushed array of flat records
 function appendRecords(batch) {
   let added = false;
   for (const r of batch) {
     if (!r || !r.type || !r.ts) continue;
-    if (r.ts <= (lastTs[r.type] || 0)) continue;
-    lastTs[r.type] = r.ts;
-    latest[r.type] = r;
-    history.push(r);
+    const key = r.entity ? `${r.type}:${r.entity}:${r.source}` : r.type;
+    if (!history[key]) {
+      const known = meta.series.find(s => s.key === key);
+      history[key] = {
+        kind: r.type, entity: r.entity || "",
+        display: known ? known.display : (r.entity || r.type),
+        source: r.source, points: [],
+      };
+    }
+    if (r.ts <= (lastTs[key] || 0)) continue;
+    lastTs[key] = r.ts;
+    history[key].points.push({ ts: r.ts, data: r.data });
     added = true;
   }
   if (!added) return;
 
-  const cutoff = Date.now() / 1000 - range - 5;
-  history = history.filter(r => r.ts >= cutoff);
+  // prune relative to the newest data timestamp, not the browser clock, so
+  // sparse series (smart every N passes) are not pruned early by clock skew
+  let maxTs = 0;
+  for (const h of Object.values(history))
+    if (h.points.length && h.points[h.points.length - 1].ts > maxTs)
+      maxTs = h.points[h.points.length - 1].ts;
+  const cutoff = maxTs - range - 5;
+  for (const h of Object.values(history))
+    h.points = h.points.filter(p => p.ts >= cutoff);
 
   rebuildSeries();
   renderTables();
@@ -317,13 +314,14 @@ function appendRecords(batch) {
 
 // ---------------------------------------------------------------- tables
 
-// NFS server health + client sessions. All nfsd counters are cumulative,
-// so rates are derived from the two newest nfs records.
+// NFS server health + client sessions. v3 nfsd counters are already deltas,
+// so rates are delta / Δts of the two newest records.
 function renderNfs() {
-  const cur = latest.nfs?.data;
-  const recs = recordsOf("nfs");
-  const prev = recs.length >= 2 ? recs[recs.length - 2].data : null;
-  const dt = prev ? latest.nfs.ts - recs[recs.length - 2].ts : 0;
+  const nfsKeys = seriesKeys("nfs");
+  const pts = nfsKeys.length ? history[nfsKeys[0]].points : [];
+  const cur = pts.at(-1)?.data;
+  const prev = pts.length >= 2 ? pts[pts.length - 2].data : null;
+  const dt = pts.length >= 2 ? pts.at(-1).ts - pts[pts.length - 2].ts : 0;
   const rate = get => {
     if (!prev || dt <= 0) return null;
     const a = get(cur), b = get(prev);
@@ -380,39 +378,68 @@ function renderNfs() {
   }).join("") || `<tr><td colspan="5" style="color:var(--muted)">无 NFSv4 客户端</td></tr>`;
 }
 
-function renderTables() {
-  const pools = latest.zfs?.data?.pools || [];
-  const sensors = latest.temp?.data?.sensors || [];
-  const procs = latest.proc?.data?.procs || [];
-  const cpu = latest.cpu?.data;
-  const ram = latest.ram?.data;
+// per-disk SMART health summary from the newest smart_health records
+function renderDiskHealth() {
+  const rows = [];
+  for (const k of seriesKeys("smart_health")) {
+    const rec = latestOf(k);
+    if (!rec) continue;
+    const d = rec.data;
+    const cls = d.status === 2 ? "crit"
+      : d.reallocated > 0 || d.pending > 0 || d.uncorrectable > 0 ||
+        d.media_errors > 0 ? "warn" : "";
+    const badge = d.status === 1 ? `<span class="badge online">PASSED</span>`
+      : d.status === 2 ? `<span class="badge faulted">FAILED</span>`
+      : `<span class="badge degraded">?</span>`;
+    const wear = d.wear_pct >= 0 ? `${d.wear_pct}%` : "–";
+    rows.push(`<tr class="${cls}">
+      <td>${esc(history[k].display || k)}</td>
+      <td>${badge}</td>
+      <td>${fmtHours(d.power_on_hours)}</td>
+      <td>${fmtCount(d.reallocated)}</td>
+      <td>${fmtCount(d.pending)}</td>
+      <td>${fmtCount(d.uncorrectable)}</td>
+      <td>${fmtCount(d.media_errors)}</td>
+      <td>${wear}</td>
+    </tr>`);
+  }
+  $("disk-health").querySelector("tbody").innerHTML = rows.join("")
+    || `<tr><td colspan="8" style="color:var(--muted)">无 SMART 数据（smartctl 不可用？）</td></tr>`;
+}
 
-  // pools
+function renderTables() {
+  // zfs pools: one record per pool
+  const pools = [];
+  for (const k of seriesKeys("zfs")) {
+    const rec = latestOf(k);
+    if (rec) pools.push({ display: history[k].display || rec.data.name, ...rec.data });
+  }
   const tb = $("pools").querySelector("tbody");
   tb.innerHTML = pools.map(p => {
     const cls = p.cap >= 90 ? "crit" : p.cap >= 80 ? "warn" : "";
     const health = p.health.toLowerCase();
     return `<tr>
-      <td>${p.name}</td>
+      <td>${esc(p.display)}</td>
       <td style="min-width:110px"><div class="bar-wrap"><div class="bar ${cls}" style="width:${p.cap}%"></div></div></td>
       <td>${fmtBytes(p.alloc)} / ${fmtBytes(p.size)}</td>
       <td>${p.frag}%</td>
-      <td><span class="badge ${health}">${p.health}</span></td>
+      <td><span class="badge ${health}">${esc(p.health)}</span></td>
     </tr>`;
   }).join("") || `<tr><td colspan="5" style="color:var(--muted)">无 ZFS 池</td></tr>`;
 
-  // temps — grouped like the backend sorts them:
-  // nvme -> bay disks -> other disks -> board sensors
-  // each label belongs to its FIRST matching group only
+  // temps grouped: nvme -> bay disks -> other disks -> board sensors;
+  // each display name belongs to its FIRST matching group only
   const tmax = {};
-  for (const t of sensors) {
-    const key = t.label;
-    if (!(key in tmax) || t.c > tmax[key]) tmax[key] = t.c;
+  for (const k of [...seriesKeys("temp"), ...seriesKeys("smart_temp")]) {
+    const rec = latestOf(k);
+    if (!rec) continue;
+    const label = history[k].display || history[k].entity || k;
+    if (!(label in tmax) || rec.data.c > tmax[label]) tmax[label] = rec.data.c;
   }
   const tempGroups = [
-    { title: "NVMe",      match: l => /^nvme/.test(l) },
+    { title: "NVMe",      match: l => /nvme/.test(l) },
     { title: "盘位硬盘",  match: l => /disk-\d+/.test(l) },
-    { title: "其他硬盘",  match: l => /^sd..?$/.test(l) },
+    { title: "其他硬盘",  match: l => /\bsd[a-z]\b/.test(l) },
     { title: "板载",      match: () => true },
   ];
   const byGroup = new Map(tempGroups.map(g => [g.title, []]));
@@ -424,31 +451,35 @@ function renderTables() {
     return `<div class="temp-group"><h3>${g.title}</h3><div class="temp-grid">` +
       items.map(([label, c]) => {
         const cls = c >= 75 ? "t-hot" : c >= 60 ? "t-warm" : "t-ok";
-        return `<div class="temp ${cls}"><span class="label" title="${label}">${label}</span><span class="value">${c.toFixed(1)}°C</span></div>`;
+        return `<div class="temp ${cls}"><span class="label" title="${esc(label)}">${esc(label)}</span><span class="value">${c.toFixed(1)}°C</span></div>`;
       }).join("") + "</div></div>";
   }).join("") || `<span style="color:var(--muted)">无温度传感器</span>`;
 
   // temperature-history chips + hottest-sensor corner value
   $("temp-chips").innerHTML = charts.temp.series.map(ser =>
-    `<button class="chip ${ser.on !== false ? "on" : ""}" data-sensor="${ser.name}" style="--c:${ser.color}">${ser.name}</button>`
+    `<button class="chip ${ser.on !== false ? "on" : ""}" data-sensor="${esc(ser.name)}" style="--c:${ser.color}">${esc(ser.name)}</button>`
   ).join("");
   const hottest = Object.entries(tmax).sort((a, b) => b[1] - a[1])[0];
   $("temp-now").textContent = hottest ? `最热 ${hottest[0]} ${hottest[1].toFixed(0)}°C` : "";
 
-  // procs
+  // procs: one bundled record per pass
+  const procRec = latestOf(seriesKeys("proc")[0] ?? "");
+  const procs = procRec?.data?.procs || [];
   $("procs").querySelector("tbody").innerHTML = procs.map(p =>
-    `<tr><td>${p.comm}</td><td>${p.pid}</td><td>${fmtPct(p.cpu)}</td><td>${fmtBytes(p.rss)}</td></tr>`
+    `<tr><td>${esc(p.comm)}</td><td>${p.pid}</td><td>${fmtPct(p.cpu)}</td><td>${fmtBytes(p.rss)}</td></tr>`
   ).join("") || `<tr><td colspan="4" style="color:var(--muted)">–</td></tr>`;
 
+  renderDiskHealth();
   renderNfs();
 
   // header stats
-  $("load").textContent = cpu ? cpu.load.map(x => x.toFixed(2)).join(" / ") : "–";
-  $("uptime").textContent = cpu ? fmtUptime(cpu.uptime) : "–";
+  const cpuRec = latestOf("cpu");
+  $("load").textContent = cpuRec ? cpuRec.data.load.map(x => x.toFixed(2)).join(" / ") : "–";
+  $("uptime").textContent = cpuRec ? fmtUptime(cpuRec.data.uptime) : "–";
 
   const bad = pools.filter(p => p.health !== "ONLINE");
   $("health").textContent = bad.length
-    ? `⚠ ${bad.map(p => `${p.name}:${p.health}`).join("  ")}`
+    ? `⚠ ${bad.map(p => `${p.display}:${p.health}`).join("  ")}`
     : (pools.length ? "所有池 ONLINE" : "无 ZFS 池");
   $("health").style.color = bad.length ? "var(--orange)" : "var(--muted)";
 
@@ -456,8 +487,9 @@ function renderTables() {
   const lastCpu = charts.cpu.series[0].pts.at(-1);
   $("cpu-now").textContent = lastCpu ? fmtPct(lastCpu.v) : "";
   const lastMem = charts.mem.series[0].pts.at(-1);
+  const ramRec = latestOf("ram");
   $("mem-now").textContent = lastMem
-    ? fmtPct(lastMem.v) + (ram ? " · " + fmtBytes(ram.total - ram.avail) : "") : "";
+    ? fmtPct(lastMem.v) + (ramRec ? " · " + fmtBytes(ramRec.data.total - ramRec.data.avail) : "") : "";
   const lastNet = charts.net.series[0].pts.at(-1);
   const lastTx = charts.net.series[1].pts.at(-1);
   $("net-now").textContent = lastNet
@@ -473,8 +505,8 @@ function redrawAll() { Object.values(charts).forEach(drawChart); }
 // ---------------------------------------------------------------- main
 
 async function loadHistory() {
-  const batch = await jget(`/api/history?seconds=${range}&points=1200`);
-  resetFromRecords(batch);
+  const grouped = await jget(`/api/history?seconds=${range}&points=1200`);
+  resetFromHistory(grouped);
   rebuildSeries();
   renderTables();
   redrawAll();
@@ -528,7 +560,7 @@ function connect() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
 
-    // data frames are JSON arrays of typed records
+    // data frames are JSON arrays of per-entity records
     if (Array.isArray(msg)) {
       appendRecords(msg);
       return;

@@ -1,9 +1,10 @@
 // nasmon — http.cpp : HTTP server on Boost.Beast + cobalt
 //
 // Routes:
-//   GET /api/meta                      host/version info
-//   GET /api/current                   newest record of each type (array)
-//   GET /api/history?seconds=&points=  downsampled history
+//   GET /api/meta                      host info + the full series list
+//   GET /api/current                   newest record of every series
+//   GET /api/history?seconds=&points=&kind=
+//                                    history grouped per series
 //   GET /ws (Upgrade)                  websocket sample push + commands
 //   GET /<path>                        static file from web_dir (no "..")
 //
@@ -107,20 +108,45 @@ string_response text_response(http::status code, std::string_view type,
 
 // ---------------------------------------------------------------------------
 
-std::string api_meta(const store &st, const http_config &cfg)
+std::string api_meta(const store &st, const http_config &cfg,
+                     std::vector<SeriesInfo> series)
 {
     std::string out = "{\"hostname\":\"";
     json_escape(out, st.hostname());
-    out += std::format("\",\"server\":\"{}\",\"interval\":{},\"now\":{},\"version\":{}}}",
-                       server_name, cfg.interval_sec, ::time(nullptr), format_version);
+    out += std::format("\",\"server\":\"{}\",\"interval\":{},\"now\":{},\"version\":{}",
+                       server_name, cfg.interval_sec, ::time(nullptr),
+                       format_version);
+    out += ",\"series\":[";
+    for (std::size_t i = 0; i < series.size(); ++i)
+    {
+        const auto &s = series[i];
+        if (i)
+            out += ',';
+        out += "{\"key\":\"";
+        json_escape(out, s.key);
+        out += "\",\"kind\":\"";
+        out += type_name(s.kind);
+        out += "\"";
+        if (!s.entity.empty())
+        {
+            out += ",\"entity\":\"";
+            json_escape(out, s.entity);
+            out += "\",\"display\":\"";
+            json_escape(out, s.display);
+            out += '"';
+        }
+        out += std::format(",\"source\":\"{}\"}}", source_name(s.source));
+    }
+    out += "]}";
     return out;
 }
 
 cobalt::task<std::string> api_history(store &st, std::string_view target)
 {
-    // target: "/api/history?seconds=N&points=M"
+    // target: "/api/history?seconds=N&points=M&kind=temp"
     u64 seconds = 3600;
     std::size_t points = 600;
+    std::optional<SampleType> kind;
     for (std::size_t pos = target.find('?');
          pos != std::string_view::npos && pos + 1 < target.size();)
     {
@@ -137,21 +163,74 @@ cobalt::task<std::string> api_history(store &st, std::string_view target)
             else if (key == "points")
                 points = std::clamp<std::size_t>(
                     std::strtoull(std::string(val).c_str(), nullptr, 10), 10, 5000);
+            else if (key == "kind")
+                kind = type_from_name(std::string(val));
         }
         if (amp == std::string_view::npos)
             break;
         pos = amp;
     }
 
-    const auto samples = co_await st.query(seconds, points);
-    std::string out = "[";
-    for (std::size_t i = 0; i < samples.size(); ++i)
+    auto samples = co_await st.query(seconds, points);
+    if (kind.has_value())
     {
-        if (i)
-            out += ",";
-        sample_to_json(out, samples[i]);
+        samples.erase(std::remove_if(samples.begin(), samples.end(),
+                                     [&](const TypedSample &s) {
+                                         return s.type != *kind;
+                                     }),
+                      samples.end());
     }
-    out += "]";
+
+    // display names for the group headers
+    std::map<std::string, std::string> displays;
+    for (const auto &info : st.series_list())
+        displays[info.key] = info.display;
+
+    // group records by series key in first-seen order; records arrive in ts
+    // order with the series interleaved, so grouping by adjacent runs would
+    // emit the same key many times
+    std::vector<std::string> order;
+    std::map<std::string, std::vector<const TypedSample *>> groups;
+    for (const auto &rec : samples)
+    {
+        const std::string key = rec.series_key();
+        if (groups[key].empty())
+            order.push_back(key);
+        groups[key].push_back(&rec);
+    }
+
+    // {"<series key>":{"kind":...,"points":[{"ts":...,"data":{...}}, ...]}, ...}
+    std::string out = "{";
+    bool first_group = true;
+    for (const auto &key : order)
+    {
+        const auto &g = groups[key];
+        const auto &rec = *g[0];
+        if (!first_group)
+            out += ',';
+        first_group = false;
+        out += "\"";
+        json_escape(out, key);
+        out += std::format("\":{{\"kind\":\"{}\"", type_name(rec.type));
+        if (!rec.entity.empty())
+        {
+            out += ",\"entity\":\"";
+            json_escape(out, rec.entity);
+            out += "\",\"display\":\"";
+            json_escape(out, displays.contains(key) ? displays[key] : rec.entity);
+            out += '"';
+        }
+        out += std::format(",\"source\":\"{}\",\"points\":[",
+                           source_name(rec.source));
+        for (std::size_t i = 0; i < g.size(); ++i)
+        {
+            if (i)
+                out += ',';
+            sample_to_json(out, *g[i]);
+        }
+        out += "]}";
+    }
+    out += "}";
     co_return out;
 }
 
@@ -195,7 +274,7 @@ cobalt::task<void> handle_connection(Stream stream, server_context ctx, int fd)
             {
                 std::string body;
                 if (path == "/api/meta")
-                    body = api_meta(*ctx.st, ctx.cfg);
+                    body = api_meta(*ctx.st, ctx.cfg, ctx.st->series_list());
                 else if (path == "/api/current")
                 {
                     const auto latest = ctx.st->latest();
