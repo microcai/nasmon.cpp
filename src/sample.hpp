@@ -65,6 +65,7 @@ enum class SampleType : u16
     nfs = 8,
     smart_temp = 9,
     smart_health = 10,
+    machine = 11,
 };
 
 // where a record came from; `temp` and `smart_temp` for the same entity
@@ -75,6 +76,7 @@ enum class Source : u8
     hwmon = 1,
     smart = 2,
     zpool = 3,
+    machined = 4,
 };
 
 const char *type_name(SampleType t);
@@ -126,6 +128,20 @@ struct SmartHealth
     i64 start_stop = -1;    // Start_Stop_Count raw
     i32 wear_pct = -1;      // NVMe percentage_used
     i32 spare_pct = -1;     // NVMe available_spare percent
+};
+
+// one systemd-machined machine (container or VM); the `.host` pseudo machine
+// is not recorded. `state` is opening/running/closing (systemd does not
+// consider it stable API), `klass` is container or vm, `leader` is the host
+// PID defining the machine's lifetime, `started` is the registration time in
+// unix seconds (0 when unknown)
+struct MachineRecord
+{
+    char state[16];
+    char klass[16];
+    u32 leader = 0;
+    u32 reserved = 0;
+    u64 started = 0;
 };
 
 struct Proc
@@ -226,7 +242,7 @@ struct SmartTempRecord
 using RecordData =
     std::variant<CpuRecord, RamRecord, NetRecord, IoRecord, TempRecord,
                  ZfsRecord, ProcRecord, NfsRecord, SmartTempRecord,
-                 SmartHealth>;
+                 SmartHealth, MachineRecord>;
 
 struct TypedSample
 {

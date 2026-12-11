@@ -46,6 +46,12 @@ const fmtCount = n => n == null ? "–"
   : n >= 1e3 ? (n / 1e3).toFixed(1) + "k"
   : String(n);
 const fmtHours = h => h == null || h < 0 ? "–" : fmtCount(h) + "h";
+const fmtDateTime = ts => ts ? new Date(ts * 1000).toLocaleString() : "–";
+const fmtAgo = ts => {
+  if (!ts) return "–";
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  return s < 60 ? `${s}s 前` : `${fmtUptime(s)}前`;
+};
 // client names and bay labels come from outside: never inject raw HTML
 const esc = s => String(s).replace(/[&<>"']/g,
   c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -378,6 +384,46 @@ function renderNfs() {
   }).join("") || `<tr><td colspan="5" style="color:var(--muted)">无 NFSv4 客户端</td></tr>`;
 }
 
+// systemd-machined containers/VMs: one record per machine, newest record
+// wins. state is opening/running/closing; class is container/vm.
+function renderMachines() {
+  const typeText = c => c === "container" ? "容器"
+    : c === "vm" ? "虚拟机" : (c || "–");
+  const badge = s => {
+    const cls = s === "running" ? "online" : s === "opening" ? "degraded" : "faulted";
+    return `<span class="badge ${cls}">${esc(s || "?")}</span>`;
+  };
+
+  const rows = [];
+  let running = 0;
+  for (const k of seriesKeys("machine")) {
+    const rec = latestOf(k);
+    if (!rec) continue;
+    const d = rec.data || {};
+    if (d.state === "running") running++;
+    const name = history[k].display || history[k].entity || k;
+    const cls = d.state === "running" ? "" : d.state === "opening" ? "warn" : "crit";
+    rows.push({
+      name,
+      html: `<tr class="${cls}">
+        <td title="${esc(name)}">${esc(name)}</td>
+        <td>${esc(typeText(d.class))}</td>
+        <td>${badge(d.state)}</td>
+        <td>${d.leader ? d.leader : "–"}</td>
+        <td title="${esc(fmtDateTime(d.started))}">${fmtAgo(d.started)}</td>
+      </tr>`,
+    });
+  }
+  rows.sort((a, b) => a.name.localeCompare(b.name));
+
+  $("machines").querySelector("tbody").innerHTML = rows.map(r => r.html).join("")
+    || `<tr><td colspan="5" style="color:var(--muted)">无容器 / 虚拟机（machined 未运行？）</td></tr>`;
+  $("machines-now").textContent = rows.length
+    ? `${rows.length} 个 · ${running} 运行`
+      + (running < rows.length ? ` · ${rows.length - running} 异常` : "")
+    : "";
+}
+
 // per-disk SMART health summary from the newest smart_health records
 function renderDiskHealth() {
   const rows = [];
@@ -471,6 +517,7 @@ function renderTables() {
 
   renderDiskHealth();
   renderNfs();
+  renderMachines();
 
   // header stats
   const cpuRec = latestOf("cpu");

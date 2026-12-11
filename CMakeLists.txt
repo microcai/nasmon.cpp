@@ -30,16 +30,43 @@ include_directories(BEFORE ${CMAKE_SOURCE_DIR}/third_party/boost_1_92_0)
 add_subdirectory(third_party/boost_1_92_0 boost-build)
 
 find_library(LIBURING uring REQUIRED)
+find_package(sdbus-c++ 2.4 CONFIG REQUIRED)
+
+# ---------------------------------------------------------------------------
+# D-Bus bindings: the machine1 proxy header is generated at build time from
+# our trimmed XML (client-side methods/property getters annotated as C++20
+# awaitables) using the system sdbus-c++-xml2cpp tool.
+# ---------------------------------------------------------------------------
+find_program(SDBUS_CPP_XML2CPP sdbus-c++-xml2cpp REQUIRED)
+set(MACHINE1_XML ${CMAKE_CURRENT_SOURCE_DIR}/dbus/org.freedesktop.machine1.xml)
+set(MACHINE1_PROXY_DIR ${CMAKE_CURRENT_BINARY_DIR}/dbus)
+set(MACHINE1_PROXY ${MACHINE1_PROXY_DIR}/org.freedesktop.machine1-proxy.h)
+add_custom_command(
+    OUTPUT ${MACHINE1_PROXY}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${MACHINE1_PROXY_DIR}
+    COMMAND ${SDBUS_CPP_XML2CPP} ${MACHINE1_XML} --proxy=${MACHINE1_PROXY}
+    DEPENDS ${MACHINE1_XML}
+    COMMENT "Generating org.freedesktop.machine1 proxy (sdbus-c++-xml2cpp)"
+    VERBATIM)
+add_custom_target(machine1-bindings DEPENDS ${MACHINE1_PROXY})
 
 add_executable(nasmon
     src/main.cpp
     src/sample.cpp
     src/collect.cpp
+    src/dbus.cpp
+    src/machine.cpp
     src/store.cpp
     src/http.cpp
     src/feed.cpp
     src/ws.cpp)
-target_link_libraries(nasmon PRIVATE Boost::cobalt Boost::asio ${LIBURING})
+add_dependencies(nasmon machine1-bindings)
+target_include_directories(nasmon PRIVATE ${MACHINE1_PROXY_DIR})
+target_link_libraries(nasmon PRIVATE
+    Boost::cobalt
+    Boost::asio
+    SDBusCpp::sdbus-c++
+    ${LIBURING})
 
 # ---------------------------------------------------------------------------
 # Install layout (relative to CMAKE_INSTALL_PREFIX, usually /usr):

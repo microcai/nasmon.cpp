@@ -24,6 +24,7 @@ struct collector_config
     int zfs_sec = 30;       // zpool list cadence
     int nfs_sec = 15;       // nfsd stats + client list cadence
     int smart_sec = 60;     // smartctl cadence (per-disk temp + health)
+    int machine_sec = 15;   // systemd-machined machine state cadence
     int top_n = 8;          // process top-N size
 };
 

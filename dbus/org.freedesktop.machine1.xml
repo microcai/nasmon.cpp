@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Trimmed copy of systemd's org.freedesktop.machine1 introspection data
+  (/tmp/systemd-262.1/man/org.freedesktop.machine1.xml), reduced to what
+  nasmon actually consumes.  Every method/property getter is annotated as a
+  client-side C++20 awaitable, so sdbus-c++-xml2cpp generates members that
+  return sdbus::Awaitable<T> and can be co_awaited from cobalt coroutines.
+
+  EmitsChangedSignal annotations are kept so the generator does not register
+  PropertiesChanged signal matches we have no use for.
+-->
+<node name="/org/freedesktop/machine1">
+
+  <interface name="org.freedesktop.machine1.Manager">
+    <method name="ListMachines">
+      <annotation name="org.freedesktop.DBus.Method.Async" value="client" />
+      <annotation name="org.freedesktop.DBus.Method.Async.ClientImpl" value="awaitable" />
+      <arg type="a(ssso)" name="machines" direction="out" />
+    </method>
+  </interface>
+
+  <interface name="org.freedesktop.machine1.Machine">
+    <property name="State" type="s" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="false" />
+      <annotation name="org.freedesktop.DBus.Property.Get.Async" value="client" />
+      <annotation name="org.freedesktop.DBus.Property.Get.Async.ClientImpl" value="awaitable" />
+    </property>
+    <property name="Leader" type="u" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="const" />
+      <annotation name="org.freedesktop.DBus.Property.Get.Async" value="client" />
+      <annotation name="org.freedesktop.DBus.Property.Get.Async.ClientImpl" value="awaitable" />
+    </property>
+    <property name="Timestamp" type="t" access="read">
+      <annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="const" />
+      <annotation name="org.freedesktop.DBus.Property.Get.Async" value="client" />
+      <annotation name="org.freedesktop.DBus.Property.Get.Async.ClientImpl" value="awaitable" />
+    </property>
+  </interface>
+
+</node>

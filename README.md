@@ -14,6 +14,7 @@
 - **SMART 磁盘健康**：每盘一次 `smartctl -A -H` 同时解析温度与健康度（SMART 总判、通电时长、重分配/待决/不可修复扇区、NVMe 磨损与备用空间、介质错误）；USB 桥自动重试 `-d sat`
 - **双源温度去重**：同一块盘的 `temp`（hwmon/drivetemp）与 `smart_temp`（smartctl）各存一条记录，查询时按来源优先级 hwmon > smart 去重
 - **NFS 服务监控**：读取内核 nfsd 统计（线程/请求/读写操作/回复缓存/陈旧句柄/RPC 错误/线程池排队压力）并列出 NFSv4 客户端会话，纯 procfs，无需 fork
+- **systemd 容器/虚拟机状态**：通过 system bus 调用 `org.freedesktop.machine1`（systemd-machined），列出已注册的 machine 并采集 `State`/`Class`/`Leader`/`Timestamp`，每个 machine 一条 `machine` 记录；连接在后台线程建立（失败按 5s/30s/1min 重试），`co_await dbus.connection()` 就绪后再采集，XML 生成的代理方法可直接 `co_await`
 - **按天存储**：`/var/cache/nasmon/YYYYMMDD.nm`（UTC 日），可丢弃、可裁剪，内存 ring 保留近期数据供查询；版本不符的旧文件直接截断重写
 - **温度按盘位展示**：结合 udev `/dev/disk/by-bay`，`sdX` 会显示成 `exp-0-disk-N` 硬盘笼盘位
 - **零前端依赖**：`www/` 里是纯 HTML/CSS/JS + Canvas，无外部 CDN
@@ -109,10 +110,13 @@ src/
   main.cpp     参数解析、采样任务编排、gather 生命周期管理
   sample.hpp/.cpp  数据模型（series = 类型/实体/来源）+ v3 二进制编解码 + JSON 输出
   collect.hpp/.cpp procfs/sysfs 采集，zpool/smartctl 异步 fork+exec
+  dbus.hpp/.cpp    共享 system bus 连接 + asio/cobalt 事件循环 pump
+  machine.hpp/.cpp systemd-machined 客户端（复用 dbus_bus 连接）
   store.hpp/.cpp   内存 ring、按天文件写入/读取、历史降采样
   feed.hpp/.cpp    WebSocket 扇出（一次序列化，多订阅者）
   http.hpp/.cpp    Beast HTTP 服务器、静态文件、JSON API、WS 升级
   ws.hpp/.cpp      WebSocket 会话：推送协程与命令读取协程竞速
+dbus/            org.freedesktop.machine1.xml（裁剪版 IDL，标注 awaitable）
 www/            仪表盘（index.html / app.js / style.css）
 nasmon.service   systemd 单元示例
 ```
@@ -124,6 +128,8 @@ nasmon.service   systemd 单元示例
 - C++23 编译器（`std::format`，建议 GCC 13+）
 - CMake ≥ 3.20、Ninja
 - `liburing`
+- 系统安装的 `sdbus-c++` ≥ 2.4（CMake Config package；需要其 `sdbus::Awaitable`）
+- 系统安装的 `sdbus-c++-xml2cpp`（构建时从 `dbus/*.xml` 生成代理头）
 - 仓库自带的 Boost 1.92（`third_party/boost_1_92_0`，构建时只编译 cobalt/asio）
 
 ```bash
@@ -152,6 +158,7 @@ cmake --build build
 | `--zfs-every` | `30` | `zpool list` 周期（秒） |
 | `--nfs-every` | `15` | nfsd 统计与 NFSv4 客户端列表周期（秒） |
 | `--smart-every` | `60` | smartctl 周期（秒）：每盘一次调用同时产出温度 + 健康度记录 |
+| `--machine-every` | `15` | systemd-machined 容器/虚拟机状态周期（秒） |
 | `--keep-days` | `30` | 数据文件保留天数，`0` 表示不清理 |
 | `--top-n` | `8` | 进程 Top-N 数量 |
 
@@ -165,7 +172,7 @@ cmake --build build
 | GET | `/ws` | WebSocket：记录推送 + 控制命令 |
 | GET | `/<path>` | `web_dir` 下的静态文件（拒绝 `..`） |
 
-记录 JSON 统一为 `{"type":"io","entity":"sda","source":"procfs","ts":1700000000,"data":{...}}`。`type` 取 `cpu/ram/net/io/temp/zfs/proc/nfs/smart_temp/smart_health`；`cpu/ram/proc/nfs` 是系统级记录（无 `entity`），其余每实体一条。差值类字段（`net.rx/tx`、`io.rd/wr/io_ticks`、nfs 计数器）是相邻两次采集的**原始差值**，速率 = 差值 / Δts 由前端计算。
+记录 JSON 统一为 `{"type":"io","entity":"sda","source":"procfs","ts":1700000000,"data":{...}}`。`type` 取 `cpu/ram/net/io/temp/zfs/proc/nfs/smart_temp/smart_health/machine`；`cpu/ram/proc/nfs` 是系统级记录（无 `entity`），其余每实体一条。差值类字段（`net.rx/tx`、`io.rd/wr/io_ticks`、nfs 计数器）是相邻两次采集的**原始差值**，速率 = 差值 / Δts 由前端计算。
 
 `/api/history` 响应形状：
 
@@ -229,7 +236,7 @@ sudo systemctl enable --now nasmon
 
 ## 前端说明
 
-- 四张实时曲线（CPU / 内存 / 网络 / 磁盘 IO）+ ZFS 池表 + **硬盘健康表（SMART）** + NFS 服务健康与客户端会话 + 温度历史 + 温度列表 + 进程 Top-N
+- 四张实时曲线（CPU / 内存 / 网络 / 磁盘 IO）+ ZFS 池表 + **容器/虚拟机状态表**（名称/类型/状态/Leader/启动时长，运行中之外的 state 高亮）+ **硬盘健康表（SMART）** + NFS 服务健康与客户端会话 + 温度历史 + 温度列表 + 进程 Top-N
 - 曲线由 `/api/meta` 的 series 清单驱动：温度历史每个传感器一条线，点击下方色块可显示/隐藏；点击传感器标签只画线不填充面积
 - 网络/磁盘曲线 = 所有实体 series 的差值按时间戳分桶求和再除以 Δts（后端存差值，前端算速率）
 - 时间范围（10 分 / 1 时 / 6 时 / 24 时）保存在 `localStorage` 的 `nasmon.range`，刷新页面自动恢复

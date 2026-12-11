@@ -14,13 +14,18 @@
 //   collect.hpp/.cpp metric collection (blocking bits: procfs scraping,
 //                    fork/exec of zpool/smartctl — brief stalls of the
 //                    loop are accepted on a home NAS)
+//   machine.hpp/.cpp systemd-machined machines (containers/VMs) over D-Bus;
+//                    proxy generated from dbus/org.freedesktop.machine1.xml
+//   dbus.hpp/.cpp    shared system bus + asio/cobalt pump (all proxies use it)
 //   store.hpp/.cpp   on-disk ring + in-memory recent history
 //   http.hpp/.cpp    static files + API
 //   www/             dashboard (plain html/js/css, no external assets)
 
 #include "collect.hpp"
+#include "dbus.hpp"
 #include "feed.hpp"
 #include "http.hpp"
+#include "machine.hpp"
 #include "store.hpp"
 
 #include <algorithm>
@@ -57,6 +62,7 @@ void print_usage(std::ostream &os)
         "              [--web-dir ./www] [--data-dir /var/cache/nasmon]\n"
         "              [--interval 5] [--proc-every 10] [--temp-every 30]\n"
         "              [--zfs-every 30] [--nfs-every 15] [--smart-every 60]\n"
+        "              [--machine-every 15]\n"
         "              [--keep-days 30] [--top-n 8]\n"
         "\n"
         "  --port        TCP listen port (default 8787, or none if --unix-socket\n"
@@ -68,6 +74,7 @@ void print_usage(std::ostream &os)
         "  --zfs-every   `zpool list` period in seconds\n"
         "  --nfs-every   nfsd stats + client list period in seconds\n"
         "  --smart-every smartctl period in seconds (per-disk temp + health)\n"
+        "  --machine-every systemd-machined machine state period in seconds\n"
         "  --keep-days   delete data files older than this many days (0 = keep)\n");
 }
 
@@ -146,6 +153,8 @@ std::optional<nasmon_config> parse_options(int argc, char *argv[])
         if (rc == 0) { c.cc.nfs_sec = static_cast<int>(n); continue; }
         if ((rc = num_of(i, "--smart-every", n, 1, 86400)) < 0) return std::nullopt;
         if (rc == 0) { c.cc.smart_sec = static_cast<int>(n); continue; }
+        if ((rc = num_of(i, "--machine-every", n, 1, 86400)) < 0) return std::nullopt;
+        if (rc == 0) { c.cc.machine_sec = static_cast<int>(n); continue; }
 
         if (auto v = value_of(i, "--web-dir"))
         {
@@ -213,6 +222,55 @@ cobalt::task<void> sampler_loop(int period_sec, store &st, feed &fd,
     }
 }
 
+// systemd-machined machines (containers/VMs). The shared bus and its
+// connector/pump live in dbus_bus; this loop waits for the connection first.
+cobalt::task<void> machine_loop(dbus_bus &bus, int period_sec, store &st,
+                                feed &fd)
+{
+    sdbus::IConnection *conn = nullptr;
+    try
+    {
+        // polled every 10ms until the background connector is ready
+        conn = co_await bus.connection();
+    }
+    catch (const boost::system::system_error &e)
+    {
+        if (e.code() != asio::error::operation_aborted)
+            std::cerr << std::format("nasmon: machine1: {}\n", e.what());
+        co_return;
+    }
+
+    machine_source src(conn);
+    if (!src.available())
+        co_return;
+
+    for (;;)
+    {
+        try
+        {
+            auto batch = co_await src.collect();
+            if (!batch.empty())
+            {
+                fd.publish(batch);
+                st.submit(std::move(batch));
+            }
+        }
+        catch (const boost::system::system_error &e)
+        {
+            if (e.code() == asio::error::operation_aborted)
+                co_return;
+            std::cerr << std::format("nasmon: machine collect failed: {}\n",
+                                     e.what());
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << std::format("nasmon: machine collect failed: {}\n",
+                                     e.what());
+        }
+        co_await sleep_secs(period_sec);
+    }
+}
+
 }  // namespace
 
 }  // namespace nasmon
@@ -239,6 +297,9 @@ try
     auto st = std::make_shared<nasmon::store>(ex, c.data_dir, c.keep_days,
                                              ring_capacity);
     auto fd = std::make_shared<nasmon::feed>();
+    // shared system bus: the connector thread retries in the background and
+    // every sdbus-c++ client waits for it via bus.connection()
+    nasmon::dbus_bus bus;
     c.hc.interval_sec = c.cc.interval_sec;
 
     nasmon::collector col(c.cc);
@@ -276,6 +337,8 @@ try
         nasmon::sampler_loop(c.cc.zfs_sec, *st, *fd, zfs_fetch),
         nasmon::sampler_loop(c.cc.nfs_sec, *st, *fd, nfs_fetch),
         nasmon::sampler_loop(c.cc.smart_sec, *st, *fd, smart_fetch),
+        nasmon::machine_loop(bus, c.cc.machine_sec, *st, *fd),
+        bus.pump(),
         st->run_writer(), nasmon::serve_http(c.hc, st, fd));
     co_return 0;
 }

@@ -80,6 +80,7 @@ const char *type_name(SampleType t)
     case SampleType::nfs: return "nfs";
     case SampleType::smart_temp: return "smart_temp";
     case SampleType::smart_health: return "smart_health";
+    case SampleType::machine: return "machine";
     }
     return "unknown";
 }
@@ -92,6 +93,7 @@ const char *source_name(Source s)
     case Source::hwmon: return "hwmon";
     case Source::smart: return "smart";
     case Source::zpool: return "zpool";
+    case Source::machined: return "machined";
     }
     return "unknown";
 }
@@ -101,7 +103,8 @@ std::optional<SampleType> type_from_name(std::string_view name)
     for (const auto t : {SampleType::cpu, SampleType::ram, SampleType::net,
                          SampleType::io, SampleType::temp, SampleType::zfs,
                          SampleType::proc, SampleType::nfs,
-                         SampleType::smart_temp, SampleType::smart_health})
+                         SampleType::smart_temp, SampleType::smart_health,
+                         SampleType::machine})
         if (name == type_name(t))
             return t;
     return std::nullopt;
@@ -117,6 +120,7 @@ bool has_entity(SampleType t)
     case SampleType::zfs:
     case SampleType::smart_temp:
     case SampleType::smart_health:
+    case SampleType::machine:
         return true;
     default:
         return false;
@@ -286,6 +290,16 @@ std::string encode_record(const TypedSample &s)
         put(data, d.start_stop);
         put(data, d.wear_pct);
         put(data, d.spare_pct);
+        break;
+    }
+    case SampleType::machine:
+    {
+        const auto &d = std::get<MachineRecord>(s.data);
+        put_chars(data, d.state);
+        put_chars(data, d.klass);
+        put(data, d.leader);
+        put(data, d.reserved);
+        put(data, d.started);
         break;
     }
     }
@@ -487,6 +501,19 @@ bool decode_record(std::string_view buf, std::size_t &pos,
             !get(data, d.start_stop) || !get(data, d.wear_pct) ||
             !get(data, d.spare_pct))
             return false;
+        s.data = std::move(d);
+        break;
+    }
+    case SampleType::machine:
+    {
+        MachineRecord d;
+        if (!get_bytes(data, d.state, sizeof(d.state)) ||
+            !get_bytes(data, d.klass, sizeof(d.klass)) ||
+            !get(data, d.leader) || !get(data, d.reserved) ||
+            !get(data, d.started))
+            return false;
+        d.state[sizeof(d.state) - 1] = '\0';
+        d.klass[sizeof(d.klass) - 1] = '\0';
         s.data = std::move(d);
         break;
     }
@@ -736,6 +763,19 @@ void sample_to_json(std::string &out, const TypedSample &s)
             d.pending, d.uncorrectable, d.media_errors, d.start_stop,
             d.wear_pct, d.spare_pct);
         break;  // the footer below closes the data object
+    }
+    case SampleType::machine:
+    {
+        const auto &d = std::get<MachineRecord>(s.data);
+        out += "\"state\":\"";
+        json_escape(out, field(d.state));
+        out += "\",\"class\":\"";
+        json_escape(out, field(d.klass));
+        out += "\",\"leader\":";
+        out += std::to_string(d.leader);
+        out += ",\"started\":";
+        out += std::to_string(d.started);
+        break;
     }
     }
 
